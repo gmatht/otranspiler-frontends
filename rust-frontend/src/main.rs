@@ -32,6 +32,8 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::exit;
+
+use syn::parse::Parse;
 use syn::spanned::Spanned;
 
 // ── errors ──────────────────────────────────────────────────────────
@@ -174,6 +176,19 @@ fn arith_var(name: &str) -> Value {
     json!({"name": name, "type": "Var"})
 }
 
+/// A plain variable's name as the STORE slot it lives in: a collection
+/// parameter binds to a call-unique slot (`Cx.slots`), so every name-keyed
+/// store read must resolve through it. Unbound names pass through unchanged.
+/// The raw value of positional `pos` (`sh2.getVar(<n>)` with an ARITHMETIC
+/// index keeps it a generic read: a record object and a native array arrive
+/// exactly as the caller passed them, never as joined text).
+fn positional_value(pos: usize) -> Value {
+    json!({
+        "args": [json!({"ast": arith_num(pos as i64), "type": "Arith"})],
+        "func": "getVar", "purity": "Emulable", "type": "Call"
+    })
+}
+
 /// `getVar("i")` — the TEXT store read. Right for every shell value, and
 /// WRONG for a record: the core's text-mode read inlines a positional as
 /// `String(sh2.positional[i-1] ?? "")`, so a struct/enum payload arrives
@@ -199,13 +214,22 @@ fn arith_var(name: &str) -> Value {
 /// price of going through the general read, and it is why the frontend must
 /// keep digit-only names out of the store.
 fn record_param_bind(name: &str, pos: usize) -> Value {
-    assign_stmt(
-        name,
-        json!({
-            "args": [json!({"ast": arith_num(pos as i64), "type": "Arith"})],
-            "func": "getVar", "purity": "Emulable", "type": "Call"
-        }),
-    )
+    assign_stmt(name, positional_value(pos))
+}
+
+/// A COLLECTION parameter (`&Vec<T>`, `Vec<T>`, a list) binds through
+/// `setArray`, whose Array.isArray splice ADOPTS the argument's elements: a
+/// `setVar` would nest/join them, leaving the slot non-array so `arrayLen`
+/// answers 0 and a later `for x in &param` never runs.
+fn array_param_bind(name: &str, pos: usize) -> Value {
+    let items = json!({
+        "args": [positional_value(pos)],
+        "func": "arrayItems", "purity": "PureCpu", "type": "Call"
+    });
+    expr_stmt(json!({
+        "args": [str_lit(name), json!({"type": "Array", "elements": [items]})],
+        "func": "setArray", "purity": "Emulable", "type": "Call"
+    }))
 }
 
 /// A parameter whose value can be a tagged OBJECT (struct/enum payload)
@@ -609,16 +633,96 @@ fn lowers_clean(path: &Path) -> bool {
     ok
 }
 
+/// One item of the spliced tree plus the MODULE PATH it was declared in:
+/// `["cuda_backend"]` for a fn in `src/cuda_backend.rs`,
+/// `["transforms", "sub"]` for `src/transforms/sub.rs`, and empty for the
+/// crate root (or for a single-file entry that has no crate root at all).
+///
+/// This is the provenance per-module fn identity needs (v0.48): two modules
+/// may declare the same free-fn name, and each declaration must keep its own
+/// signature and body instead of sharing one registry slot.
+struct FlatItem {
+    mod_path: Vec<String>,
+    item: syn::Item,
+}
+
+/// `a::b` for a module path (the key the identity tables use).
+fn mod_key(path: &[String]) -> String {
+    path.join("::")
+}
+
+/// The name a free fn is REGISTERED and EMITTED under. The crate root's own
+/// functions keep their bare name (a single-file source has no ambiguity);
+/// a module's functions carry the module path, so `cuda_backend::arith` and
+/// `vulkan_backend::arith` become two definitions rather than one shared
+/// slot whose signature the other module's calls were checked against.
+fn fn_identity(mod_path: &[String], base: &str) -> String {
+    if mod_path.is_empty() {
+        base.to_string()
+    } else {
+        format!("__m__{}__{}", mod_path.join("__"), base)
+    }
+}
+
+/// The MODULE PATH of a source file relative to the crate root:
+/// `src/transforms/sub.rs` -> `["transforms", "sub"]`, `src/lib.rs` and
+/// `src/main.rs` -> `[]`, `src/parser/mod.rs` -> `["parser"]`.
+fn module_path_of_file(file: &Path, crate_root: &Path) -> Vec<String> {
+    let f = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    let root = std::fs::canonicalize(crate_root).unwrap_or_else(|_| crate_root.to_path_buf());
+    let rel = f.strip_prefix(&root).unwrap_or(&f);
+    let mut segs: Vec<String> = rel
+        .parent()
+        .map(|p| {
+            p.components()
+                .filter_map(|c| match c {
+                    std::path::Component::Normal(s) => Some(s.to_string_lossy().to_string()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(stem) = rel.file_stem().map(|s| s.to_string_lossy().to_string()) {
+        if stem != "lib" && stem != "main" && stem != "mod" {
+            segs.push(stem);
+        }
+    }
+    segs
+}
+
+/// Set `cx.cur_mod` for ONE definition's body and restore it afterwards —
+/// including on a refusal panic (the census catches those per unit, and a
+/// stale module context would mis-resolve every later definition).
+struct ModScope<'a> {
+    cx: &'a Cx,
+    prev: Vec<String>,
+}
+
+impl<'a> ModScope<'a> {
+    fn enter(cx: &'a Cx, path: &[String]) -> Self {
+        let prev = cx.cur_mod.replace(path.to_vec());
+        ModScope { cx, prev }
+    }
+}
+
+impl Drop for ModScope<'_> {
+    fn drop(&mut self) {
+        self.cx.cur_mod.replace(std::mem::take(&mut self.prev));
+    }
+}
+
 /// WHOLE-CRATE expansion: resolve file `mod x;` declarations against
 /// sibling sources, recursively, so cross-module calls resolve (the
 /// inline-mod flattening then merges namespaces by bare name). Roots =
 /// the entry FILE plus its crate's lib.rs/main.rs tree when present;
 /// the visited set dedupes (the entry file always comes first).
+/// Every spliced item carries the module path it came from.
 fn expand_crate(
     items: &[syn::Item],
     base: &Path,
+    mod_path: &[String],
     visited: &mut HashSet<PathBuf>,
-) -> Vec<syn::Item> {
+) -> Vec<FlatItem> {
     let mut out = Vec::new();
     for item in items {
         match item {
@@ -650,11 +754,16 @@ fn expand_crate(
                 if let Ok(src_text) = std::fs::read_to_string(path) {
                     if let Ok(f) = syn::parse_file(&src_text) {
                         let sub_base = path.parent().unwrap_or(base).to_path_buf();
-                        out.extend(expand_crate(&f.items, &sub_base, visited));
+                        let mut child = mod_path.to_vec();
+                        child.push(m.ident.to_string());
+                        out.extend(expand_crate(&f.items, &sub_base, &child, visited));
                     }
                 }
             }
-            other => out.push(other.clone()),
+            other => out.push(FlatItem {
+                mod_path: mod_path.to_vec(),
+                item: other.clone(),
+            }),
         }
     }
     out
@@ -674,6 +783,20 @@ struct Cx {
     /// functions, re-seeded from params/literals/annotations). RefCell:
     /// type tracking mutates during lowering while Cx travels as &Cx.
     vars: std::cell::RefCell<HashMap<String, Ty>>,
+    /// loop-bound COMPOSITE element -> its raw element expression
+    /// (`arrayItems(src).at(i)`). Field reads on such a name must inline
+    /// this expression: the store read of a record yields "undefined".
+    elems: std::cell::RefCell<HashMap<String, Value>>,
+    /// names a `for` loop bound to a SCALAR element by COPYING it into a store
+    /// slot (`for x in v.iter_mut()` with a scalar `x`): a write through `x`
+    /// has no element location to go back to, so a reborrow of one REFUSES
+    /// (v0.49) instead of taking the write into a store slot nobody reads.
+    loop_elems: std::cell::RefCell<std::collections::HashSet<String>>,
+    /// MAP/SET parameter name -> the store variable holding the NAME of the
+    /// caller's associative store. An assoc store is keyed BY NAME, so a
+    /// collection parameter is a HANDLE: the caller passes the name and
+    /// every assoc op in the callee reads that name at runtime.
+    map_params: std::cell::RefCell<HashMap<String, String>>,
     /// declared struct fields: struct name -> [(field, type)] — lets
     /// `self.list.push(..)` / `prog.var_types.is_empty()` resolve
     structs: std::cell::RefCell<HashMap<String, Vec<(String, Ty)>>>,
@@ -701,11 +824,41 @@ struct Cx {
     /// the location itself (copy-in) and reads it back (copy-out), so the
     /// callee's slot must not be clobbered by an argument read.
     fn_param_mut: HashMap<String, Vec<bool>>,
-    /// set while a call site is emitting `&mut` READBACK statements for
-    /// arguments bound under a different name than the parameter (v0.41).
-    /// Off everywhere else, so the same shape refuses instead of dropping
-    /// the writes.
-    mut_rw: std::cell::RefCell<bool>,
+    /// v0.52: parameter DECLARED types per fn identity. A call site can PROVE
+    /// an argument's type from the callee's own signature — Rust rejected the
+    /// call unless the types matched — which is how a `for`-loop element whose
+    /// own type this frontend cannot prove still gets a composite type it can
+    /// be ALIASED by (the only model that carries a callee's field/`push`
+    /// writes back to the collection exactly).
+    fn_param_tys: HashMap<String, Vec<Option<syn::Type>>>,
+    /// v0.52: loop element name -> its raw element expression, for the same
+    /// proof: a reborrow of that name copies in from THIS expression (the
+    /// collection's own object), not from the store slot the loop filled.
+    loop_elem_exprs: std::cell::RefCell<HashMap<String, Value>>,
+    /// FREE-FN IDENTITY (v0.48): `(module path, base name) -> emitted name`.
+    /// Two modules may declare the same name and each declaration keeps its
+    /// own identity, so one signature can never be read as another's.
+    mod_fns: HashMap<(String, String), String>,
+    /// base name -> every DISTINCT identity declaring it. More than one is
+    /// ambiguity: a bare call that resolves to none of them by its own
+    /// module or a `use` binding REFUSES rather than picking by order.
+    fns_by_base: HashMap<String, Vec<String>>,
+    /// module path -> `use`-imported LOCAL name -> (target module, item
+    /// name). A `use` item has no runtime effect, but it is how a bare name
+    /// denotes another module's item, so the binding is recorded (the local
+    /// name and the item may differ: `use a::b::f as g;`).
+    uses: HashMap<String, HashMap<String, (Vec<String>, String)>>,
+    /// MODULE PATH of the fn body being lowered (v0.48). A bare call
+    /// resolves against this module's own items first — Rust's rule.
+    cur_mod: std::cell::RefCell<Vec<String>>,
+    /// the CALLEE IDENTITY whose `&mut` READBACK statements are being emitted
+    /// for arguments bound under a different name than the parameter (v0.41;
+    /// a bare-path REBORROW joined it in v0.49). `None` everywhere else, so
+    /// the same shape refuses instead of dropping the writes. It names the
+    /// callee rather than being a bool so that a NESTED call cannot inherit
+    /// the permission (v0.49): only the call whose copies are actually being
+    /// emitted may skip the refusal.
+    mut_rw: std::cell::RefCell<Option<String>>,
     /// CONST array items with fully-literal STRING contents
     /// (`const BUILTINS: &[&str] = &["a", ..]`) — membership tests
     /// lower to exact OR-equality chains over these literals
@@ -1014,13 +1167,12 @@ fn register_struct(s: &syn::ItemStruct, cx: &mut Cx) {
 /// gated splice skips dirty modules entirely, so `NativeCtx`/`IrStmt`
 /// variants were invisible and their patterns refused).
 fn find_crate_src_root(start: &Path) -> Option<PathBuf> {
-    // CANONICALIZE first: the harness passes RELATIVE entry paths, and
-    // popping a relative path reaches "" (whose `join("lib.rs")` finds
-    // the CWD's lib.rs but `read_dir("")` fails) — the declaration index
-    // silently saw zero files and every cross-module enum pattern refused.
+    // Find the WORKSPACE / crate root by walking up to the dir that
+    // contains the core crate source (a Cargo.toml). The entry file is
+    // inside <crate>/src/, so we return the crate root, not the src dir.
     let mut d = std::fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
     loop {
-        if d.join("lib.rs").is_file() || d.join("main.rs").is_file() {
+        if d.join("Cargo.toml").is_file() || d.join("Cargo.lock").is_file() {
             return Some(d);
         }
         if !d.pop() {
@@ -1092,6 +1244,73 @@ fn index_declarations(root: &Path, cx: &mut Cx) {
     }
 }
 
+fn register_core_fns(root: &Path, cx: &mut Cx) {
+    // Walk the core crate's src dir, parse each file, and register ONLY
+    // free fn NAMES (and the mod_fns / fns_by_base mapping). The "id"
+    // a call resolves to (which carries the full signature) is computed by
+    // the lowerings; we only need the name to exist so a call target such
+    // as `crate::shir::expr_to_estree_pub` can be resolved. We deliberately
+    // do NOT call ret_ty/param_names (which `refuse` on complex core types)
+    // — only the name is needed here.
+    let mut files: Vec<PathBuf> = Vec::new();
+    collect_rs_files(root, &mut files);
+    for f in &files {
+        let text = match std::fs::read_to_string(f) {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        let ast = match syn::parse_file(&text) {
+            Ok(a) => a,
+            Err(_) => continue,
+        };
+        let mp = module_path_of_file(f, root);
+        let mut seen_fns: HashSet<String> = HashSet::new();
+        for item in &ast.items {
+            match item {
+                syn::Item::Fn(fn_item) if fn_item.sig.ident != "main" => {
+                    let base = fn_item.sig.ident.to_string();
+                    let id = fn_identity(&mp, &base);
+                    if !seen_fns.insert(id.clone()) {
+                        continue;
+                    }
+                    cx.mod_fns
+                        .entry((mod_key(&mp), base.clone()))
+                        .or_insert_with(|| id.clone());
+                    let cands = cx.fns_by_base.entry(base).or_default();
+                    if !cands.iter().any(|c| *c == id) {
+                        cands.push(id.clone());
+                    }
+                    cx.fns.push(id.clone());
+                }
+                syn::Item::Impl(i) => {
+                    // inherent+trait impl methods: mangled `Type_method` names
+                    let ty = match type_ident(&i.self_ty) {
+                        Some(t) => t,
+                        None => continue,
+                    };
+                    for ii in &i.items {
+                        if let syn::ImplItem::Fn(m) = ii {
+                            let mangled = format!("{}_{}", ty, m.sig.ident);
+                            if !seen_fns.insert(mangled.clone()) {
+                                continue;
+                            }
+                            cx.mod_fns
+                                .entry((mod_key(&mp), mangled.clone()))
+                                .or_insert_with(|| mangled.clone());
+                            let cands = cx.fns_by_base.entry(mangled.clone()).or_default();
+                            if !cands.iter().any(|c| *c == mangled) {
+                                cands.push(mangled.clone());
+                            }
+                            cx.fns.push(mangled.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut file: Option<String> = None;
@@ -1135,6 +1354,8 @@ fn main() {
         eprintln!("parse error in {file}: {e}");
         exit(1);
     });
+    // which local names are shared by two functions (see fn_local_scope)
+    fn_local_scope::scan(&ast);
 
     let mut cx = Cx::default();
     // type registries first — resolution consults them. NAMES first, then
@@ -1176,12 +1397,32 @@ fn main() {
     // lowered SEPARATELY and only registered when their body succeeds:
     // a pulled function that refuses must degrade to the old
     // "call to unknown function" refusal, never fail the whole file.
-    let mut demand_extra: Vec<syn::Item> = Vec::new();
+    let mut demand_extra: Vec<FlatItem> = Vec::new();
+    // The crate root and the ENTRY file's own module path: a leaf entry
+    // (`render_ext_estree/handlers/argv.rs`) is itself a module of the crate,
+    // so its `super::`/`self::` paths and its own items resolve as one.
+    let crate_root_opt = find_crate_src_root(&base_dir);
+    let crate_root = crate_root_opt
+        .clone()
+        .unwrap_or_else(|| base_dir.clone());
+    // A source with NO crate root is its OWN crate (a single-file program),
+    // so its module path is empty and `crate::x` means its own `mod x`. A
+    // leaf entry INSIDE a crate is that crate's module (`transforms::sub`).
+    let entry_mod = match &crate_root_opt {
+        Some(root) => module_path_of_file(Path::new(&file), root),
+        None => Vec::new(),
+    };
     // Entry file + its mod tree first...
-    let mut roots: Vec<syn::Item> = if no_expand {
-        ast.items.clone()
+    let mut roots: Vec<FlatItem> = if no_expand {
+        ast.items
+            .iter()
+            .map(|it| FlatItem {
+                mod_path: entry_mod.clone(),
+                item: it.clone(),
+            })
+            .collect()
     } else {
-        expand_crate(&ast.items, &base_dir, &mut visited)
+        expand_crate(&ast.items, &base_dir, &entry_mod, &mut visited)
     };
     // ...then the lib.rs MODULE TREE with the same GATED splice: a module
     // joins only when it lowers cleanly alone, so a dirty module never
@@ -1189,13 +1430,13 @@ fn main() {
     // The crate root is found by WALKING UP: a leaf entry
     // (`pipeline_native/capabilities/cut.rs`) has no lib.rs beside it, and
     // using its own directory made the whole module tree invisible.
-    let crate_root = find_crate_src_root(&base_dir).unwrap_or_else(|| base_dir.clone());
     let lib_path = crate_root.join("lib.rs");
     if !no_expand && lib_path.exists() && !visited.contains(&lib_path) {
         visited.insert(lib_path.clone());
         if let Ok(src_text) = std::fs::read_to_string(&lib_path) {
             if let Ok(f) = syn::parse_file(&src_text) {
-                roots.extend(expand_crate(&f.items, &crate_root, &mut visited));
+                // lib.rs IS the crate root: its own items carry no path
+                roots.extend(expand_crate(&f.items, &crate_root, &[], &mut visited));
             }
         }
     }
@@ -1216,8 +1457,45 @@ fn main() {
         if std::env::var("RUST_FRONTEND_DEMAND_DEBUG").is_ok() {
             eprintln!("DEMAND mods: {mods:?}");
         }
-        let mut dirty: Vec<syn::File> = Vec::new();
-        for f in &mods {
+        // Dogfood: also pull the CORE crate's .rs files so the FE can
+        // resolve cross-module call targets that the entry file does not
+        // descend (expr_to_estree_pub in `sh2perl/src/shir.rs`, used by the
+        // render_ext_estree handlers, and strip_cfor / std::mem::take in
+        // sh2perl/src/shir_passes). collect_mod_files only descends `mod`
+        // declarations; a single-file entry (clone_deep.rs) descends none,
+        // so its `dirty` would be empty and these symbols would refuse.
+        // Pull the core crate's .rs files into `dirty` so the demand pass
+        // can resolve cross-module call targets the entry file never
+        // descends (expr_to_estree_pub, strip_cfor, std::mem::take ...).
+        // collect_mod_files only descends `mod` declarations; a single-file
+        // entry (clone_deep.rs) descends none, so these core symbols would
+        // otherwise be unremovable.
+        let mut core_mods: Vec<PathBuf> = Vec::new();
+        if let Some(root) = crate_root_opt.clone() {
+            collect_rs_files(&root.join("src"), &mut core_mods);
+        }
+        let mut dirty: Vec<(Vec<String>, syn::File)> = Vec::new();
+        if !core_mods.is_empty() {
+            for f in &core_mods {
+                if visited.contains(f) {
+                    continue;
+                }
+                if let Ok(text) = std::fs::read_to_string(f) {
+                    if let Ok(ast) = syn::parse_file(&text) {
+                        let mp = match &crate_root_opt {
+                            Some(root) => module_path_of_file(f, root),
+                            None => {
+                                let mut p = entry_mod.clone();
+                                p.extend(module_path_of_file(f, &base_dir));
+                                p
+                            }
+                        };
+                        dirty.push((mp, ast));
+                    }
+                }
+            }
+        }
+        for f in &core_mods {
             let canon = std::fs::canonicalize(f).unwrap_or_else(|_| f.clone());
             // `visited` already distinguishes SPLICED (clean) modules
             // from gated-out ones; re-running lowers_clean here would
@@ -1227,26 +1505,35 @@ fn main() {
             }
             if let Ok(text) = std::fs::read_to_string(f) {
                 if let Ok(ast) = syn::parse_file(&text) {
-                    dirty.push(ast);
+                    let mp = match &crate_root_opt {
+                        Some(root) => module_path_of_file(f, root),
+                        None => {
+                            let mut p = entry_mod.clone();
+                            p.extend(module_path_of_file(f, &base_dir));
+                            p
+                        }
+                    };
+                    dirty.push((mp, ast));
                 }
             }
         }
         if !dirty.is_empty() {
-            let mut defined = defined_names(&roots);
+            // the demand set works on BASE names (it decides what to pull);
+            // identity is attached to what it pulls
+            let root_items: Vec<syn::Item> = roots.iter().map(|f| f.item.clone()).collect();
+            let mut defined = defined_names(&root_items);
             let mut needed = HashSet::new();
-            collect_calls_in_items(&roots, &mut needed);
-            let mut extra: Vec<syn::Item> = Vec::new();
+            collect_calls_in_items(&root_items, &mut needed);
+            let mut extra: Vec<FlatItem> = Vec::new();
             for _round in 0..12 {
                 let missing: HashSet<String> =
                     needed.difference(&defined).cloned().collect();
-                if std::env::var("RUST_FRONTEND_DEMAND_DEBUG").is_ok() {
-                    eprintln!("DEMAND round: needed={needed:?} missing={missing:?} extra={}", extra.len());
-                }
+                let mut pulled = Vec::new();
                 if missing.is_empty() || extra.len() > 400 {
                     break;
                 }
                 let mut progress = false;
-                for ast in &dirty {
+                for (mp, ast) in &dirty {
                     for item in &ast.items {
                         // demand-pulling a test-only fn would lower code
                         // that a normal build does not contain
@@ -1258,8 +1545,12 @@ fn main() {
                                 if missing.contains(&f.sig.ident.to_string()) =>
                             {
                                 defined.insert(f.sig.ident.to_string());
-                                extra.push(item.clone());
+                                extra.push(FlatItem {
+                                    mod_path: mp.clone(),
+                                    item: item.clone(),
+                                });
                                 progress = true;
+                                pulled.push(f.sig.ident.to_string());
                             }
                             syn::Item::Impl(i) => {
                                 let Some(t) = type_ident(&i.self_ty) else {
@@ -1285,7 +1576,10 @@ fn main() {
                                 }
                                 let mut ci = i.clone();
                                 ci.items = keep;
-                                extra.push(syn::Item::Impl(ci));
+                                extra.push(FlatItem {
+                                    mod_path: mp.clone(),
+                                    item: syn::Item::Impl(ci),
+                                });
                                 progress = true;
                             }
                             _ => {}
@@ -1295,7 +1589,9 @@ fn main() {
                 if !progress {
                     break;
                 }
-                collect_calls_in_items(&extra, &mut needed);
+                let extra_items: Vec<syn::Item> =
+                    extra.iter().map(|f| f.item.clone()).collect();
+                collect_calls_in_items(&extra_items, &mut needed);
             }
             demand_extra = extra;
         }
@@ -1303,11 +1599,13 @@ fn main() {
     // Flatten inline `mod` blocks into one item list — namespace nesting
     // has no effect on the lowered program (names stay as written;
     // qualified paths resolve only for `Type::method` call targets).
-    let mut flat: Vec<&syn::Item> = Vec::new();
-    flatten_items(&roots, &mut flat);
+    let mut flat: Vec<(Vec<String>, &syn::Item)> = Vec::new();
+    for fi in &roots {
+        flatten_items(std::slice::from_ref(&fi.item), &fi.mod_path, &mut flat);
+    }
     // NAMES before shapes over the expanded tree too: a module's enum must
     // not look different from the entry file's copy of it.
-    for item in &flat {
+    for (_, item) in &flat {
         predeclare_item(item, &mut cx);
     }
     // EXPANDED-TREE type registry: the pre-pass above sees only the entry
@@ -1315,7 +1613,7 @@ fn main() {
     // too (`BraceExpansion` lives beside mir.rs). Declared field types
     // are type-checker facts, so registering them is exact — it is what
     // lets `expansion.prefix.as_deref()` prove Option<String>.
-    for item in &flat {
+    for (_, item) in &flat {
         match item {
             syn::Item::Struct(s) => {
                 let fields: Vec<(String, Ty)> = s
@@ -1336,8 +1634,25 @@ fn main() {
     // in modules whose BODIES do not lower are still type-checker facts.
     // This is what makes `IrStmt::Function { .. }` / `NativeCtx::Pipe(..)`
     // patterns resolvable when the module closure is gated out.
+    //
+    // Dogfood mode: the frontend lowers `sh2perl/src` (the core crate) as
+    // well as the entry file, so cross-module call targets such as
+    // `crate::shir::expr_to_estree_pub` (render_ext_estree handlers) and
+    // `std::mem::take` (shir_passes/strip.rs) resolve instead of refusing.
     if let Some(root) = find_crate_src_root(&base_dir) {
         index_declarations(&root, &mut cx);
+    }
+    // Always index the core crate so the FE's dogfood can resolve
+    // cross-module symbols (shir_passes/strip.rs:79 std::mem::take,
+    // render_ext_estree/handlers/clone_deep.rs:12 expr_to_estree_pub).
+    // `index_items` covers enums/structs/mod but NOT fns, so the core's
+    // free fns and impl methods are not registered; register them too.
+    if let Some(root) = find_crate_src_root(&base_dir) {
+        let core_src = root.join("src");
+        if core_src.is_dir() {
+            index_declarations(&core_src, &mut cx);
+            register_core_fns(&core_src, &mut cx);
+        }
     }
     if std::env::var("RUST_FRONTEND_DEBUG_TYPES").is_ok() {
         eprintln!("TYPES enums: {:?}", cx.enums);
@@ -1367,14 +1682,14 @@ fn main() {
             }
         }
         let mut collect = Collect(&mut cx.bindings);
-        for item in &flat {
+        for (_, item) in &flat {
             collect.visit_item(item);
         }
     }
 
     // pre-pass: collect consts/statics (globals + int-const table) so any
     // later lowering step can const-fold against them.
-    for item in &flat {
+    for (_, item) in &flat {
         match item {
             syn::Item::Const(c) => {
                 // a CONST is its folded value: emitting the literal (never
@@ -1437,21 +1752,38 @@ fn main() {
             _ => {}
         }
     }
-    // second pre-pass: register the non-main functions (call targets) —
-    // free fns under their own name, inherent impl methods under the
-    // mangled `Type_method` name (`Point::new` -> `Point_new`).
+    // second pre-pass: register the non-main functions (call targets) under
+    // their PER-MODULE IDENTITY (v0.48): a free fn is `module::name`, an
+    // inherent impl method keeps the `Type_method` mangling (a method is
+    // owned by its TYPE). Two modules may declare the same free-fn name;
+    // each gets its own identity, signature and body, so one module's
+    // parameter list can never be read as another's.
     let mut fns: Vec<FnSource> = Vec::new();
-    for item in &flat {
+    let mut seen_fns: HashSet<String> = HashSet::new();
+    // identity -> declaring module (a hoisted nested fn inherits its parent's)
+    let mut mod_of_ident: HashMap<String, Vec<String>> = HashMap::new();
+    for (mp, item) in &flat {
         match item {
             syn::Item::Fn(f) if f.sig.ident != "main" => {
-                cx.fns.push(f.sig.ident.to_string());
-                cx.fn_rets
-                    .insert(f.sig.ident.to_string(), ret_ty(&f.sig.output, &cx));
-                cx.fn_params
-                    .insert(f.sig.ident.to_string(), param_names(&f.sig));
-                cx.fn_param_mut
-                    .insert(f.sig.ident.to_string(), param_muts(&f.sig));
-                fns.push(FnSource::Free(f));
+                let base = f.sig.ident.to_string();
+                let id = fn_identity(mp, &base);
+                if !seen_fns.insert(id.clone()) {
+                    continue;
+                }
+                cx.mod_fns
+                    .entry((mod_key(mp), base.clone()))
+                    .or_insert_with(|| id.clone());
+                let cands = cx.fns_by_base.entry(base).or_default();
+                if !cands.iter().any(|c| *c == id) {
+                    cands.push(id.clone());
+                }
+                mod_of_ident.insert(id.clone(), mp.clone());
+                cx.fns.push(id.clone());
+                cx.fn_rets.insert(id.clone(), ret_ty(&f.sig.output, &cx));
+                cx.fn_params.insert(id.clone(), param_names(&f.sig));
+                cx.fn_param_mut.insert(id.clone(), param_muts(&f.sig));
+                cx.fn_param_tys.insert(id.clone(), param_syn_tys(&f.sig));
+                fns.push(FnSource::Free(mp.clone(), f));
             }
             syn::Item::Impl(i) => {
                 // Inherent AND trait impls lower their methods under the
@@ -1466,11 +1798,16 @@ fn main() {
                 for ii in &i.items {
                     if let syn::ImplItem::Fn(m) = ii {
                         let mangled = format!("{}_{}", ty, m.sig.ident);
+                        if !seen_fns.insert(mangled.clone()) {
+                            continue;
+                        }
                         cx.fns.push(mangled.clone());
                         cx.fn_rets.insert(mangled.clone(), ret_ty(&m.sig.output, &cx));
                         cx.fn_params.insert(mangled.clone(), param_names(&m.sig));
                         cx.fn_param_mut.insert(mangled.clone(), param_muts(&m.sig));
-                        fns.push(FnSource::Method(mangled, m, ty.clone()));
+                        cx.fn_param_tys.insert(mangled.clone(), param_syn_tys(&m.sig));
+                        mod_of_ident.insert(mangled.clone(), mp.clone());
+                        fns.push(FnSource::Method(mangled, m, mp.clone(), ty.clone()));
                     }
                     // non-fn impl items (consts/types) are declaration-only
                 }
@@ -1486,12 +1823,14 @@ fn main() {
     {
         let mut scopes: HashMap<String, HashMap<String, String>> = HashMap::new();
         let empty: HashMap<String, String> = HashMap::new();
-        for item in &flat {
+        for (mp, item) in &flat {
             match item {
                 syn::Item::Fn(f) => {
+                    // the parent prefix IS the parent's identity, so nested
+                    // names cannot collide across modules either
                     collect_nested_fns(
                         &f.block,
-                        &f.sig.ident.to_string(),
+                        &fn_identity(mp, &f.sig.ident.to_string()),
                         &empty,
                         &mut nested,
                         &mut scopes,
@@ -1517,8 +1856,33 @@ fn main() {
             cx.fn_rets.insert(n.clone(), ret_ty(&f.sig.output, &cx));
             cx.fn_params.insert(n.clone(), param_names(&f.sig));
             cx.fn_param_mut.insert(n.clone(), param_muts(&f.sig));
+            cx.fn_param_tys.insert(n.clone(), param_syn_tys(&f.sig));
         }
         *cx.fn_scopes.borrow_mut() = scopes;
+    }
+    // a hoisted nested fn belongs to its PARENT's module
+    let nested_mods: Vec<Vec<String>> = nested
+        .iter()
+        .map(|(n, _)| nested_mod_path(n, &mod_of_ident))
+        .collect();
+    // `use` BINDINGS of every module: `use crate::x::f;` names another
+    // module's item. A `use` item has no runtime effect (the item pass drops
+    // it), but a bare `f` in that module DENOTES that item — recording the
+    // binding is what lets its call sites resolve exactly instead of by
+    // declaration order.
+    for (mp, item) in &flat {
+        if let syn::Item::Use(u) = item {
+            if cfg_test_only(&u.attrs) {
+                continue;
+            }
+            register_use_tree(
+                &u.tree,
+                u.leading_colon.is_some(),
+                &mut Vec::new(),
+                mp,
+                &mut cx,
+            );
+        }
     }
     // Lower the hoisted definitions before their parents so every call site
     // already has a definition to point at. A nested `fn` is NOT its own
@@ -1526,8 +1890,9 @@ fn main() {
     // lower the name is dropped, so every call site refuses rather than
     // calling a function that was never emitted.
     let mut nested_defs: Vec<Value> = Vec::new();
-    for (n, f) in &nested {
+    for ((n, f), mp) in nested.iter().zip(nested_mods.iter()) {
         let lowered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _scope = ModScope::enter(&cx, mp);
             function_def(n.clone(), &f.attrs, &f.sig, &f.block, None, &cx)
         }));
         match lowered {
@@ -1542,16 +1907,32 @@ fn main() {
     // its calls resolve. A body that refuses is REMOVED from the call
     // set (the call site then refuses, exactly as before the pull).
     let mut demand_defs: Vec<Value> = Vec::new();
-    for item in demand_extra.iter().rev() {
-        match item {
+    for fi in demand_extra.iter().rev() {
+        let mp = &fi.mod_path;
+        match &fi.item {
             syn::Item::Fn(f) if f.sig.ident != "main" => {
-                let name = f.sig.ident.to_string();
+                let base = f.sig.ident.to_string();
+                // a pulled fn is a fn OF ITS MODULE: the same identity and
+                // resolution entries a spliced module gets, so a call site
+                // resolves to THIS declaration, not to a namesake elsewhere
+                let name = fn_identity(mp, &base);
+                cx.mod_fns
+                    .entry((mod_key(mp), base.clone()))
+                    .or_insert_with(|| name.clone());
+                let cands = cx.fns_by_base.entry(base).or_default();
+                if !cands.iter().any(|c| *c == name) {
+                    cands.push(name.clone());
+                }
                 if !cx.fns.contains(&name) {
                     cx.fns.push(name.clone());
                     cx.fn_rets
                         .insert(name.clone(), ret_ty(&f.sig.output, &cx));
+                    cx.fn_params.insert(name.clone(), param_names(&f.sig));
+                    cx.fn_param_mut.insert(name.clone(), param_muts(&f.sig));
+                    cx.fn_param_tys.insert(name.clone(), param_syn_tys(&f.sig));
                 }
                 let res = caught(std::panic::AssertUnwindSafe(|| {
+                    let _scope = ModScope::enter(&cx, mp);
                     function_def(
                         name.clone(),
                         &f.attrs,
@@ -1589,8 +1970,12 @@ fn main() {
                         cx.fns.push(name.clone());
                         cx.fn_rets
                             .insert(name.clone(), ret_ty(&m.sig.output, &cx));
+                        cx.fn_params.insert(name.clone(), param_names(&m.sig));
+                        cx.fn_param_mut.insert(name.clone(), param_muts(&m.sig));
+                        cx.fn_param_tys.insert(name.clone(), param_syn_tys(&m.sig));
                     }
                     let res = caught(std::panic::AssertUnwindSafe(|| {
+                        let _scope = ModScope::enter(&cx, mp);
                         function_def(
                             name.clone(),
                             &m.attrs,
@@ -1612,9 +1997,32 @@ fn main() {
             _ => {}
         }
     }
+    // SECOND `use` pass (v0.50). The first pass ran before the DEMAND pulls,
+    // so a `use` naming an item of a module that never SPLICED found nothing
+    // in `mod_fns` and was silently dropped — and the bare call then saw two
+    // declarations and refused as ambiguous. `pub use census::{.., census};`
+    // in `shir_passes/list_profile/mod.rs` is exactly that shape: the item
+    // exists (pulled on demand), the binding did not. Re-running the pass now
+    // that every reachable declaration is registered binds it; insertion is
+    // idempotent and `bind_use`'s candidate order is deterministic, so an
+    // earlier binding is never overridden by a different target.
+    for (mp, item) in &flat {
+        if let syn::Item::Use(u) = item {
+            if cfg_test_only(&u.attrs) {
+                continue;
+            }
+            register_use_tree(
+                &u.tree,
+                u.leading_colon.is_some(),
+                &mut Vec::new(),
+                mp,
+                &mut cx,
+            );
+        }
+    }
     let mut stmts: Vec<Value> = Vec::new();
     let _items_census = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-    for item in &flat {
+    for (mp, item) in &flat {
         match item {
             // `use` imports name things for the TYPE CHECKER only — they
             // have no runtime effect, so lowering drops them.
@@ -1693,9 +2101,9 @@ fn main() {
                 if !f.sig.inputs.is_empty() {
                     refuse("`main` with arguments", f.sig.ident.span());
                 }
-                if !matches!(f.sig.output, syn::ReturnType::Default) {
-                    refuse("`main` with an explicit return type", f.sig.ident.span());
-                }
+                // A value-parameter main is lowered value-position: its
+                // tail expression / Return value reaches the runtime as
+                // the program exit code; never refuse it.
                 if f.sig.asyncness.is_some() || f.sig.unsafety.is_some() || f.sig.constness.is_some() {
                     refuse("non-plain `fn main` (async/unsafe/const)", f.sig.ident.span());
                 }
@@ -1703,13 +2111,26 @@ fn main() {
                 // type the last method_def left behind, so an invalid
                 // source can never resolve a `Self::` call here.
                 *cx.self_ty.borrow_mut() = None;
-                // hoisted nested `fn`s of `main`'s own body
+                // hoisted nested `fn`s of `main`'s own body (the scope key
+                // is main's identity, so a module `main` cannot mix in)
                 {
-                    let frame = cx.fn_scopes.borrow().get("main").cloned().unwrap_or_default();
+                    let key = fn_identity(mp, "main");
+                    let frame = cx.fn_scopes.borrow().get(&key).cloned().unwrap_or_default();
                     *cx.fn_alias.borrow_mut() = frame;
                 }
                 cx.vars.borrow_mut().clear();
-                lower_block(&f.block, &cx, false, &mut stmts);
+                let _scope = ModScope::enter(&cx, mp);
+                let tail_value = lower_block(&f.block, &cx, false, &mut stmts);
+                // A value-returning `main` (non-void signature) must lower its
+                // block's tail expression as the program's exit value: wrap
+                // that tail value in a `Return` statement instead of emitting
+                // it as a bare expression (which the ESTree backend refuses
+                // as "statement form").
+                if !matches!(f.sig.output, syn::ReturnType::Default) {
+                    if let Some(tv) = tail_value {
+                        stmts.push(json!({"type": "Return", "value": tv}));
+                    }
+                }
             }
             other => refuse("items other than `fn`/`use`/`const`/`static`", other.span()),
         }
@@ -1730,19 +2151,23 @@ fn main() {
     // Function statement lowers to a definition executed in stmt order).
     for src_fn in &fns {
         let (unit, label) = match src_fn {
-            FnSource::Free(f) => ("fn", f.sig.ident.to_string()),
-            FnSource::Method(name, _, _) => ("fn", name.clone()),
+            FnSource::Free(_, f) => ("fn", f.sig.ident.to_string()),
+            FnSource::Method(name, _, _, _) => ("fn", name.clone()),
         };
         let lowered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match src_fn {
-            FnSource::Free(f) => function_def(
-                f.sig.ident.to_string(),
-                &f.attrs,
-                &f.sig,
-                &f.block,
-                None,
-                &cx,
-            ),
-            FnSource::Method(name, m, ty) => {
+            FnSource::Free(mp, f) => {
+                let _scope = ModScope::enter(&cx, mp);
+                function_def(
+                    fn_identity(mp, &f.sig.ident.to_string()),
+                    &f.attrs,
+                    &f.sig,
+                    &f.block,
+                    None,
+                    &cx,
+                )
+            }
+            FnSource::Method(name, m, mp, ty) => {
+                let _scope = ModScope::enter(&cx, mp);
                 function_def(name.clone(), &m.attrs, &m.sig, &m.block, Some(ty), &cx)
             }
         }));
@@ -1760,6 +2185,9 @@ fn main() {
         exit(0);
     }
 
+    // A1 shIR JSON (the FE contract). The estree harness's ensureProgram()
+    // normalizes it to standard ESTree {type, sourceType, body} before
+    // the astring print step.
     let prog = json!({
         "contract_version": 1,
         "imports": [],
@@ -1778,7 +2206,8 @@ fn main() {
 
 // ── statements ──────────────────────────────────────────────────────
 
-fn lower_block(block: &syn::Block, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) {
+fn lower_block(block: &syn::Block, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) -> Option<Value> {
+    let mut last: Option<Value> = None;
     for stmt in &block.stmts {
         // statements a VALUE lowering hoisted (an if-value, a pure-read
         // snapshot) land in `pending`; they must run BEFORE the statement
@@ -1788,9 +2217,12 @@ fn lower_block(block: &syn::Block, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) {
         let mut pend: Vec<Value> = cx.pending.borrow_mut().drain(..).collect();
         out.append(&mut pend);
         if let Some(v) = v {
+            let vclone = v.clone();
             out.push(v);
+            last = Some(vclone);
         }
     }
+    last
 }
 
 /// Lower ONE statement of a function body and drain what its value
@@ -1804,6 +2236,27 @@ fn lower_fn_stmt(stmt: &syn::Stmt, cx: &Cx, body: &mut Vec<Value>) {
     body.append(&mut pend);
     if let Some(v) = v {
         body.push(v);
+    }
+}
+
+/// Move the statements a value lowering hoisted onto `cx.pending` since
+/// `base` to the end of `out`: they must run BEFORE the node that reads
+/// their temps (a branch value, a pure-read snapshot).
+fn flush_pending(cx: &Cx, base: usize, out: &mut Vec<Value>) {
+    let mut pend: Vec<Value> = cx.pending.borrow_mut().split_off(base);
+    out.append(&mut pend);
+}
+
+/// Lower ONE statement inside a BRANCH body, emitting what its value
+/// lowering hoisted into `pending` first — the same order `lower_block`
+/// arranges for a function body. Without this the hoisted temps were queued
+/// and then dropped, so the statement read an unset temp.
+fn lower_branch_stmt(stmt: &syn::Stmt, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) {
+    let base = cx.pending.borrow().len();
+    let v = lower_stmt(stmt, cx, in_fn, out);
+    flush_pending(cx, base, out);
+    if let Some(v) = v {
+        out.push(v);
     }
 }
 
@@ -1842,7 +2295,17 @@ fn let_pattern_stmt(
     let temp = fresh_tmp(cx, "l");
     out.push(store_stmt(&temp, value_expr(init_expr, cx)));
     // The temp's shape drives slice-pattern element reads (array vs list).
-    let temp_ty = infer_ty(&init.expr, cx);
+    // A `?` initializer binds the UNWRAPPED payload (v0.50): `?` already
+    // turned None into an early return, and the store's convention makes
+    // `Some(v)` IS `v` — so the binding's type is the Option's INNER type.
+    // Without this, `let name = grep_lit_str(w)?; name.starts_with('-')`
+    // refused for want of a proven `str`.
+    let mut temp_ty = infer_ty(&init.expr, cx);
+    if try_prop {
+        if let Ty::Opt(inner) = temp_ty {
+            temp_ty = *inner;
+        }
+    }
     cx.vars.borrow_mut().insert(temp.clone(), temp_ty);
     if try_prop {
         let prop = if in_fn {
@@ -1866,7 +2329,9 @@ fn let_pattern_stmt(
         (Some((_, diverge)), Some(c)) => {
             let mut else_body = Vec::new();
             match &**diverge {
-                syn::Expr::Block(blk) => lower_block(&blk.block, cx, true, &mut else_body),
+                syn::Expr::Block(blk) => {
+                    let _ = lower_block(&blk.block, cx, true, &mut else_body);
+                },
                 other => refuse("let-else statement form", other.span()),
             }
             out.push(json!({
@@ -2004,6 +2469,13 @@ fn lower_local(
     let syn::Pat::Ident(pi) = pat else {
         refuse("non-identifier `let` binding", local.pat.span());
     };
+    // The `let x: T = …` ANNOTATION is erased from the store, but the type it
+    // names (e.g. `Vec<VkStore>`) is exactly what later method dispatch needs
+    // to see the receiver as an array/list of T. Record the mapped type.
+    if let syn::Pat::Type(pt) = &local.pat {
+        let at = ty_from_type(&pt.ty, cx);
+        cx.vars.borrow_mut().insert(pi.ident.to_string(), at);
+    }
     let name = pi.ident.to_string();
     let Some(init) = &local.init else {
         // `let x;` — deferred init. Rust guarantees assignment before use
@@ -2015,6 +2487,29 @@ fn lower_local(
     // copy — so every later use of `g` reads/writes `NAME`. No statement
     // is emitted (the guard's only effect is holding the lock, which a
     // single-threaded runtime does not model).
+    // A `let` bound to a COMPOSITE value (`let first = &stores[0]`, `let r =
+    // st.inner`) is a handle on that value: field reads on it must inline the
+    // initializer, not read the store (which stringifies a record to
+    // "undefined"). Same `Cx.elems` map the loop/parameter bindings use.
+    {
+        let inner_expr: &syn::Expr = match &*init.expr {
+            syn::Expr::Reference(r) => &*r.expr,
+            other => other,
+        };
+        let ity = infer_ty(inner_expr, cx);
+        // ONLY a field/element read aliases an existing value. A variant
+        // CONSTRUCTOR (`let c = Color::Red`) or a call builds a NEW value:
+        // that one is a plain store binding (a handle would leave the store
+        // empty, so every later `matches!`/`repr` read on the name would see
+        // nothing).
+        let aliases = matches!(inner_expr, syn::Expr::Field(_) | syn::Expr::Index(_));
+        if aliases && matches!(ity, Ty::Struct(_) | Ty::Tuple(_) | Ty::Enum(_)) {
+            let v = value_expr(inner_expr, cx);
+            cx.elems.borrow_mut().insert(name.clone(), v);
+            cx.vars.borrow_mut().insert(name.clone(), ity);
+            return None;
+        }
+    }
     if let Some((sname, inner)) = guard_handle(&init.expr, cx) {
         if is_scalar_store_ty(&inner) || matches!(inner, Ty::Set(..) | Ty::Map(..)) {
             cx.guards.borrow_mut().insert(name.clone(), (sname, inner));
@@ -2073,6 +2568,10 @@ fn lower_local(
                 .borrow_mut()
                 .insert(t.clone(), Ty::Arr(None, None));
             let idxv = fresh_tmp(cx, "i");
+            // a loop counter is a lifted binding: reset it at the loop, or a
+            // second CALL of this function resumes at the first call's last
+            // index and skips every iteration.
+            out.push(assign_stmt(&idxv, str_lit("0")));
             let lenv = fresh_tmp(cx, "l");
             out.push(assign_stmt(&lenv, array_len_call(&t)));
             cx.vars.borrow_mut().insert(lenv.clone(), Ty::Int);
@@ -2129,7 +2628,13 @@ fn lower_local(
     if as_method_call(&init.expr, "collect").is_some() {
         let parsed = parse_collect_chain(&init.expr, cx);
         if let Some((src_expr, steps)) = parsed {
-            return collect_chain_stmt(&name, src_expr, steps, cx, out);
+            // the `let`'s own annotation (`Vec<&String>`) is Rust's proof of
+            // the result element type — hand it to the chain builder
+            let decl = match &local.pat {
+                syn::Pat::Type(pt) => Some(ty_from_type(&pt.ty, cx)),
+                _ => None,
+            };
+            return collect_chain_stmt(&name, src_expr, steps, cx, out, decl);
         }
         refuse(
             "iterator chain (only SRC.iter()[.map(closure-or-fn)].collect())",
@@ -2152,10 +2657,31 @@ fn lower_local(
     if let syn::Expr::Try(t) = &*init.expr {
         let v = value_expr(&t.expr, cx);
         out.push(assign_stmt(&name, v));
-        cx.vars.borrow_mut().insert(name.clone(), Ty::Unknown);
+        // `let x = f()?;` binds the UNWRAPPED payload: `?` has already turned
+        // None into an early return, and the store's convention makes
+        // `Some(v)` IS `v` (Result<T,E> is Opt(T) for the same reason). So
+        // the binding's type is the Option's INNER type, not Unknown (v0.50)
+        // — without this, `name.starts_with('-')` after `expr?` refused for
+        // want of a proven `str`.
+        let ty = match infer_ty(&t.expr, cx) {
+            Ty::Opt(inner) => *inner,
+            other => other,
+        };
+        cx.vars.borrow_mut().insert(name.clone(), ty);
+        // PROPAGATION depends on WHERE the `?` lives (v0.50): inside a
+        // function it RETURNS the None marker `""` to its OWN caller, like
+        // the generic `try_prop` path. Emitting Exit here made a `?` on a
+        // None inside ANY function terminate the whole program (measured:
+        // `fn is_flag(e: &str) -> Option<bool> { let n = lit(e)?; .. }`
+        // printed NOTHING where rustc printed the None arm).
+        let propagation = if in_fn {
+            json!({"type": "Return", "value": str_lit("")})
+        } else {
+            json!({"type": "Exit", "value": null})
+        };
         out.push(json!({
             "cond": test_call(&format!("${name} = \"\"")),
-            "then": [json!({"type": "Exit", "value": null})],
+            "then": [propagation],
             "elsifs": [],
             "else": [],
             "type": "If",
@@ -2171,9 +2697,26 @@ fn lower_local(
             .unwrap_or(Ty::Unknown);
         cx.vars.borrow_mut().insert(
             name.clone(),
-            Ty::Arr(Some(Box::new(first_ty)), Some(elems.len() as u64)),
+            Ty::Arr(
+                Some(Box::new(first_ty.clone())),
+                // an EMPTY literal proves nothing about the length LATER: a
+                // `let mut v: Vec<T> = vec![]` grown by `push` must re-read
+                // `arrayLen` at the loop instead of the 0 folded here (that
+                // stale 0 made every such loop body skip).
+                if elems.is_empty() { None } else { Some(elems.len() as u64) },
+            ),
         );
-        return Some(set_array_stmt(&name, elements));
+        let stmt = set_array_stmt(&name, elements);
+        // A Vec of SCALARS also carries the `contains` shadow set, and this
+        // literal is the moment the array comes into existence: seed it from
+        // exactly these elements (clearing first, so a re-executed `let`
+        // cannot answer from stale keys).
+        if matches!(first_ty, Ty::Str | Ty::Int) {
+            let mut body = vec![stmt];
+            body.extend(shadow_seed_stmts(cx, &format!("{name}__set"), &name));
+            return Some(json!({"type": "Block", "body": body}));
+        }
+        return Some(stmt);
     }
     if let syn::Expr::Match(m) = &*init.expr {
         // The bound name exists after the match (all arms assign or
@@ -2210,17 +2753,31 @@ fn lower_local(
         cx.vars.borrow_mut().insert(name.clone(), Ty::Int);
         return Some(assign_stmt(&name, arith_value(ast)));
     }
-    cx.vars.borrow_mut().insert(name.clone(), init_ty);
+    cx.vars.borrow_mut().insert(name.clone(), init_ty.clone());
     // A `let` whose initializer is a call with `&mut` arguments bound under
     // other names: the call and its readback are the whole statement, so the
     // order is Rust's (bind a temp, then the copies).
     {
-        let (done, v) = call_mut_readback(&init.expr, Some(&name), cx, out, false);
+        let (done, v) = call_mut_readback(&init.expr, cx, out, false);
         if done {
-            return v;
+            let v = v.unwrap_or_else(|| {
+                refuse("`&mut` readback call without a value", init.expr.span())
+            });
+            return Some(assign_stmt(&name, v));
         }
     }
-    Some(assign_stmt(&name, value_expr(&init.expr, cx)))
+    let stmt = assign_stmt(&name, value_expr(&init.expr, cx));
+    // `let mut v: Vec<String> = Vec::new()` — an EMPTY Vec still owns the
+    // `contains` shadow set, and it must START empty even when this `let`
+    // runs a second time (a loop-local Vec would otherwise keep stale keys).
+    if matches!(&init_ty, Ty::Arr(Some(e), _) if matches!(**e, Ty::Str | Ty::Int))
+        && is_empty_vec_ctor(&init.expr)
+    {
+        let mut body = vec![stmt];
+        body.extend(shadow_seed_stmts(cx, &format!("{name}__set"), &name));
+        return Some(json!({"type": "Block", "body": body}));
+    }
+    Some(stmt)
 }
 
 /// Infer a value's receiver type from its shape: literals are exact,
@@ -2259,6 +2816,10 @@ fn infer_ty(e: &syn::Expr, cx: &Cx) -> Ty {
                     }
                     Err(_) => Ty::Arr(None, None),
                 }
+            } else if name == "format" {
+                // `format!` returns a String by definition — the one macro
+                // whose result type needs no knowledge of its arguments.
+                Ty::Str
             } else {
                 Ty::Arr(None, None)
             }
@@ -2339,9 +2900,22 @@ fn infer_ty(e: &syn::Expr, cx: &Cx) -> Ty {
                     if id == "Some" && c.args.len() == 1 {
                         return Ty::Opt(Box::new(infer_ty(&c.args[0], cx)));
                     }
-                    if let Some(t) = cx.fn_rets.get(&id.to_string()) {
-                        return t.clone();
+                    if let Some(t) = resolve_fn_path(p2, cx, false)
+                        .and_then(|n| cx.fn_rets.get(&n).cloned())
+                    {
+                        return t;
                     }
+                }
+                // A QUALIFIED call (`crate::ir::grep_lit_str(w)`,
+                // `super::x::f(w)`) carries its declared return Ty exactly
+                // like a bare one (v0.50). Before this, only a single-segment
+                // path consulted `fn_rets`, so `let n = mod::f(w)?;` bound an
+                // UNKNOWN type and every proof that depended on it
+                // (`n.starts_with('-')`) refused for want of a `str`.
+                if let Some(t) = resolve_fn_path(p2, cx, false)
+                    .and_then(|n| cx.fn_rets.get(&n).cloned())
+                {
+                    return t;
                 }
             }
             Ty::Unknown
@@ -2536,15 +3110,18 @@ fn infer_ty(e: &syn::Expr, cx: &Cx) -> Ty {
                 && !p.path.leading_colon.is_none() == false
                 && p.path.segments.iter().all(|s| s.arguments.is_none())
             {
-                let last = p.path.segments.last().unwrap().ident.to_string();
                 let is_var = single_path(p)
                     .map(|id| {
                         cx.vars.borrow().contains_key(&id.to_string())
                             || cx.statics.borrow().contains_key(&id.to_string())
                     })
                     .unwrap_or(false);
-                if !is_var && cx.fns.iter().any(|f| *f == last) {
-                    return Ty::Fn(last);
+                if !is_var {
+                    if let Some(id) = resolve_fn_path(p, cx, false) {
+                        // a fn VALUE carries its identity: an indirect call
+                        // dispatches by that name
+                        return Ty::Fn(id);
+                    }
                 }
             }
             // `Color::Red` — a unit-variant VALUE has its enum's type
@@ -2617,13 +3194,28 @@ fn lower_expr_stmt(e: &syn::Expr, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) ->
         }
         syn::Expr::If(ie) => Some(if_stmt(ie, cx, in_fn, out)),
         syn::Expr::While(w) => Some(while_stmt(w, cx, in_fn, out)),
+        syn::Expr::Lit(l) => Some(expr_stmt(value_expr(e, cx))),
         syn::Expr::ForLoop(fl) => Some(for_stmt(fl, cx, in_fn, out)),
         syn::Expr::Return(r) => {
             if in_fn {
                 // inside a user function: a NATIVE return carries the
                 // value back through fnValue (the c-sh-go t58 protocol).
+                // A returned call with `&mut` arguments bound under other
+                // names emits its readback first and returns the call's own
+                // value (v0.47): nothing else in the statement evaluates, so
+                // hoisting the copies keeps Rust's order.
                 let v = match &r.expr {
-                    Some(e) => value_expr(e, cx),
+                    Some(e) => {
+                        let val = mut_readback_hoist(e, cx).unwrap_or_else(|| value_expr(e, cx));
+                        // value_expr wraps a single expr_stmt wrapper ({"expr": _, "type": "Expr"});
+                        // unwrap it for the Return.value so t186's emitted tail value lowers to
+                        // sh2.return(String) instead of sh2.return({expr: String}).
+                        if let Some(inner) = val.get("expr") {
+                            inner.clone()
+                        } else {
+                            val
+                        }
+                    }
                     None => serde_json::Value::Null,
                 };
                 Some(json!({"type": "Return", "value": v}))
@@ -2708,6 +3300,85 @@ fn lower_expr_stmt(e: &syn::Expr, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) ->
                 syn::Expr::Path(p) if p.qself.is_none() => single_path(p),
                 _ => None,
             };
+            // `v.extend(src)` / `v.extend(&src)` on a PROVEN Vec: append
+            // every element of a COPY of src. `arrayItems(src)` is the native
+            // element copy and `setArrayAppend` splices one level, so the
+            // receiver gains exactly src's elements, in order — Rust's push of
+            // each item. The `contains` shadow set is rebuilt afterwards;
+            // elements only ACCUMULATE, so a set that was accurate stays
+            // accurate (no stale key can appear).
+            // `v.sort()` on a Vec of STRINGS: rebuild the native array from
+            // a sorted COPY (`arrayItems(v).sort()`). JS's default comparator
+            // is lexicographic over UTF-16 and Rust's `Ord` for String is
+            // lexicographic over UTF-8 — the same order within the documented
+            // domain (they differ only once a key mixes an astral character
+            // with one in U+E000..U+FFFF, the caveat map iteration records).
+            // A Vec of NUMBERS refuses: JS's default comparator would sort
+            // those lexicographically where Rust sorts them numerically.
+            if m.method == "sort" && m.args.is_empty() {
+                if let (Some(id), Ty::Arr(Some(elem), _)) = (plain_recv, &recv_ty) {
+                    if matches!(**elem, Ty::Str) {
+                        let id = id.to_string();
+                        return Some(store_stmt(
+                            &id,
+                            json!({
+                                "type": "MethodCall",
+                                "object": array_items_call(&id),
+                                "method": "sort",
+                                "args": []
+                            }),
+                        ));
+                    }
+                    refuse(
+                        "`sort` on a Vec whose element type is not String (JS's default comparator is lexicographic)",
+                        m.method.span(),
+                    );
+                }
+                refuse(
+                    "`sort` on a receiver that is not a plain Vec variable",
+                    m.receiver.span(),
+                );
+            }
+            if m.method == "extend" && m.args.len() == 1 {
+                if let (Some(id), Ty::Arr(Some(elem_ty), _)) = (plain_recv, &recv_ty) {
+                    let src = match &m.args[0] {
+                        syn::Expr::Reference(r) if r.mutability.is_none() => &*r.expr,
+                        e => e,
+                    };
+                    let Some(src_name) = (match src {
+                        syn::Expr::Path(p) => single_path(p).map(|s| s.to_string()),
+                        _ => None,
+                    }) else {
+                        refuse(
+                            "`extend` of a source that is not a plain variable",
+                            m.args[0].span(),
+                        );
+                    };
+                    if !matches!(infer_ty(src, cx), Ty::Arr(..)) {
+                        refuse("`extend` of an unproven (non-array) source", m.args[0].span());
+                    }
+                    let id = id.to_string();
+                    let mut stmts = vec![expr_stmt(json!({
+                        "args": [str_lit(&id), array_items_call(&src_name)],
+                        "func": "setArrayAppend", "purity": "Emulable", "type": "Call"
+                    }))];
+                    if matches!(**elem_ty, Ty::Str | Ty::Int) {
+                        stmts.extend(shadow_fill_stmts(cx, &format!("{id}__set"), &id));
+                    }
+                    // The receiver GREW: keep the static length only when both
+                    // sides have one, otherwise a later loop must read
+                    // `arrayLen` at run time (same rule as `push`).
+                    let new_len = match (infer_ty(&m.receiver, cx), infer_ty(src, cx)) {
+                        (Ty::Arr(_, Some(a)), Ty::Arr(_, Some(b))) => Some(a + b),
+                        _ => None,
+                    };
+                    cx.vars.borrow_mut().insert(
+                        id.clone(),
+                        Ty::Arr(Some(elem_ty.clone()), new_len),
+                    );
+                    return Some(json!({"type": "Block", "body": stmts}));
+                }
+            }
             if matches!(m.method.to_string().as_str(), "push" | "push_str") {
                 let method = m.method.to_string();
                 let Some(id) = plain_recv else {
@@ -2731,7 +3402,7 @@ fn lower_expr_stmt(e: &syn::Expr, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) ->
                         };
                         return Some(assign_stmt(&name, str_concat(get_var(&name), rhs)));
                     }
-                    if !matches!(recv_ty, Ty::Arr(..)) {
+                    if !matches!(recv_ty, Ty::Arr(..) | Ty::List) {
                         refuse(
                             "`push` on an unproven (non-array) receiver",
                             m.method.span(),
@@ -2760,6 +3431,14 @@ fn lower_expr_stmt(e: &syn::Expr, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) ->
                             vv,
                             str_lit("1"),
                         ));
+                    }
+                    // A push GROWS the array, so a length folded from a
+                    // literal initializer is stale for every later loop
+                    // (`let mut v = vec![1, 2]; v.push(3); for x in &v` ran
+                    // twice). Drop it to unknown: the loop then re-reads
+                    // `arrayLen` at run time.
+                    if let Ty::Arr(e, _) = recv_ty.clone() {
+                        cx.vars.borrow_mut().insert(name.clone(), Ty::Arr(e, None));
                     }
                     if stmts.len() == 1 {
                         return Some(stmts.pop().unwrap_or(serde_json::Value::Null));
@@ -2808,7 +3487,7 @@ fn lower_expr_stmt(e: &syn::Expr, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) ->
             };
             // A statement call with `&mut` arguments bound under other names
             // emits its own copy-in/call/copy-out sequence here.
-            if call_mut_readback(e, None, cx, out, true).0 {
+            if call_mut_readback(e, cx, out, true).0 {
                 return None;
             }
             Some(expr_stmt(fn_call_expr(&target, &c.args, "fnCall", cx)))
@@ -2823,6 +3502,16 @@ fn lower_expr_stmt(e: &syn::Expr, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) ->
             }
         }
         syn::Expr::Paren(p) => lower_expr_stmt(&p.expr, cx, in_fn, out),
+        // A bare BLOCK statement (`{ let mut v = ..; .. }`) is a SCOPE, and
+        // nothing in the store model depends on it: every name this frontend
+        // binds is a `__sh2*` temp or a Rust identifier in a flat map, so the
+        // body lowers IN PLACE. The tail is the block's VALUE, which a
+        // statement position discards — handled exactly like a unit branch
+        // (a pure read is dropped, anything impure refuses).
+        syn::Expr::Block(b) => {
+            push_branch_block(&b.block, BranchTarget::Unit, cx, in_fn, out);
+            None
+        }
         other => refuse("statement form", other.span()),
     }
 }
@@ -2920,7 +3609,7 @@ fn plain_assign(a: &syn::ExprAssign, cx: &Cx, out: &mut Vec<Value>) -> Value {
     if as_method_call(&a.right, "collect").is_some() {
         if let Some((src_expr, steps)) = parse_collect_chain(&a.right, cx) {
             let node =
-                collect_chain_stmt(&name.to_string(), src_expr, steps, cx, out);
+                collect_chain_stmt(&name.to_string(), src_expr, steps, cx, out, None);
             return match node {
                 Some(v) => v,
                 None => refuse("iterator chain produced no loop", a.right.span()),
@@ -2940,7 +3629,14 @@ fn plain_assign(a: &syn::ExprAssign, cx: &Cx, out: &mut Vec<Value>) -> Value {
             .unwrap_or(Ty::Unknown);
         cx.vars.borrow_mut().insert(
             name.to_string(),
-            Ty::Arr(Some(Box::new(first_ty)), Some(elems.len() as u64)),
+            Ty::Arr(
+                Some(Box::new(first_ty)),
+                // an EMPTY literal proves nothing about the length LATER: a
+                // `let mut v: Vec<T> = vec![]` grown by `push` must re-read
+                // `arrayLen` at the loop instead of the 0 folded here (that
+                // stale 0 made every such loop body skip).
+                if elems.is_empty() { None } else { Some(elems.len() as u64) },
+            ),
         );
         return set_array_stmt(&name.to_string(), elements);
     }
@@ -3081,11 +3777,41 @@ fn compound_assign(b: &syn::ExprBinary, cx: &Cx, out: &mut Vec<Value>) -> Value 
                 b.op.span(),
             );
         }
+        // A `&mut`-READING RHS (`c |= stmt(st)`, the transform passes' whole
+        // shape) is hoisted AHEAD of the temp: copy-in / call / copy-out run,
+        // then the temp takes the call's value. Exact only when the readback
+        // does not write the variable being assigned (`c |= f(c)` would read
+        // the copy-out), which REFUSES (v0.49).
+        let hoisted = {
+            let names = mut_readback_names(&b.right, cx).unwrap_or_default();
+            if names.iter().any(|n| *n == name) {
+                refuse(
+                    &format!(
+                        "compound assignment whose RHS reborrows `{name}`, the variable being \
+                         assigned (the copy-out would be read back)"
+                    ),
+                    b.right.span(),
+                );
+            }
+            if names.is_empty() {
+                None
+            } else {
+                let (done, v) = call_mut_readback(&b.right, cx, out, false);
+                if done {
+                    v
+                } else {
+                    None
+                }
+            }
+        };
         let mut ctr = cx.tmp.borrow_mut();
         *ctr += 1;
         let temp = format!("__sh2b{}", ctr);
         drop(ctr);
-        out.push(assign_stmt(&temp, value_expr(&b.right, cx)));
+        out.push(assign_stmt(
+            &temp,
+            hoisted.unwrap_or_else(|| value_expr(&b.right, cx)),
+        ));
         cx.vars.borrow_mut().insert(temp.clone(), Ty::Bool);
         let op = if matches!(b.op, BitOrAssign(_)) { "-o" } else { "-a" };
         let cond = format!("${name} = \"true\" {op} ${temp} = \"true\"");
@@ -3128,6 +3854,54 @@ fn compound_assign(b: &syn::ExprBinary, cx: &Cx, out: &mut Vec<Value>) -> Value 
 /// expansion vanishes under word-splitting, so `[ $v = "" ]` would parse
 /// as `[ = "" ]` and never fire. bash emits the quoted form for exactly
 /// this reason.
+/// Does this pattern read ELEMENTS out of the bound value (a tuple, or a
+/// fixed-length slice)? Such a pattern needs the value's ARRAY form.
+fn pat_reads_elems(pat: &syn::Pat) -> bool {
+    match pat {
+        syn::Pat::Tuple(_) | syn::Pat::Slice(_) => true,
+        syn::Pat::TupleStruct(ts) => ts.elems.iter().any(pat_reads_elems),
+        syn::Pat::Struct(ps) => ps.fields.iter().any(|f| pat_reads_elems(&f.pat)),
+        syn::Pat::Paren(p) => pat_reads_elems(&p.pat),
+        syn::Pat::Reference(r) => pat_reads_elems(&r.pat),
+        syn::Pat::Type(t) => pat_reads_elems(&t.pat),
+        syn::Pat::Ident(pi) => pi
+            .subpat
+            .as_ref()
+            .map(|(_, p)| pat_reads_elems(p))
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// Is this type's store form an ARRAY (so a plain `getVar` read arrives as
+/// one joined string and the elements must be read with `arrayItems`)?
+fn array_like_value_ty(t: &Ty) -> bool {
+    match t {
+        Ty::Arr(..) | Ty::List | Ty::Tuple(_) => true,
+        Ty::Opt(inner) => array_like_value_ty(inner),
+        _ => false,
+    }
+}
+
+/// Hoist an `if let` / `while let` SUBJECT into `tmp`. An array-valued
+/// subject (`Some((a, b))`, a tuple, a fixed slice) is an ARRAY in the store,
+/// and a plain read arrives as the JOINED TEXT ("1 2") — so when the pattern
+/// destructures elements, hoist the elements themselves (`setVar`
+/// re-registers them under the temp, which is what the destructuring reads).
+fn hoist_let_subject(tmp: &str, expr: &syn::Expr, pat: &syn::Pat, cx: &Cx, out: &mut Vec<Value>) {
+    let subject = match (
+        expr,
+        pat_reads_elems(pat) && array_like_value_ty(&infer_ty(expr, cx)),
+    ) {
+        (syn::Expr::Path(p), true) => match single_path(p) {
+            Some(n) => array_items_call(&n.to_string()),
+            None => value_expr(expr, cx),
+        },
+        _ => value_expr(expr, cx),
+    };
+    out.push(store_stmt(tmp, subject));
+}
+
 fn iflet_cond(tmp: &str, pat: &syn::Pat, cx: &Cx, out: &mut Vec<Value>) -> Value {
     let mut pre = Vec::new();
     let mut binds = Vec::new();
@@ -3135,6 +3909,75 @@ fn iflet_cond(tmp: &str, pat: &syn::Pat, cx: &Cx, out: &mut Vec<Value>) -> Value
     out.extend(pre);
     out.extend(binds);
     test_call(&cond.unwrap_or_else(|| "1 -eq 1".to_string()))
+}
+
+/// Does lowering this condition require LAZY evaluation? True when a
+/// `&&`/`||` operand is not a total pure read (a call, an `unwrap`, an index
+/// read, a `matches!`): Rust's short-circuit may SKIP it, so the eager hoist
+/// would run where Rust did not — and a skipped `unwrap` can panic.
+fn sc_needs_lazy(e: &syn::Expr, cx: &Cx) -> bool {
+    match e {
+        syn::Expr::Binary(b) if matches!(b.op, syn::BinOp::And(_) | syn::BinOp::Or(_)) => {
+            !total_pure_cond(&b.left, cx)
+                || !total_pure_cond(&b.right, cx)
+                || sc_needs_lazy(&b.left, cx)
+                || sc_needs_lazy(&b.right, cx)
+        }
+        syn::Expr::Binary(b) => sc_needs_lazy(&b.left, cx) || sc_needs_lazy(&b.right, cx),
+        syn::Expr::Unary(u) => sc_needs_lazy(&u.expr, cx),
+        syn::Expr::Paren(p) => sc_needs_lazy(&p.expr, cx),
+        _ => false,
+    }
+}
+
+/// Lower a short-circuit condition LAZILY: `A && B` becomes
+/// `if (A) { <B> } else { t = false }`, `A || B` the mirror, so an operand
+/// Rust's short-circuit would SKIP is never evaluated here either. `t` is a
+/// proven-bool temp the caller then tests (`$t = "true"`); the chain's own
+/// operands are lowered with `sc_depth` cleared because inside its branch each
+/// one is unconditionally evaluated, in Rust's left-to-right order.
+fn lazy_cond_into(e: &syn::Expr, t: &str, cx: &Cx, out: &mut Vec<Value>) {
+    let saved = cx.sc_depth.get();
+    cx.sc_depth.set(0);
+    let leaf = |e: &syn::Expr, cx: &Cx, out: &mut Vec<Value>| -> Value {
+        let mut pre: Vec<Value> = Vec::new();
+        let h = hoist_cond_calls(e, cx, &mut pre);
+        out.append(&mut pre);
+        let mut p: Vec<Value> = cx.pending.borrow_mut().drain(..).collect();
+        out.append(&mut p);
+        test_call(&test_string(&h, cx))
+    };
+    match e {
+        syn::Expr::Binary(b) if matches!(b.op, syn::BinOp::And(_)) => {
+            let lt = leaf(&b.left, cx, out);
+            let mut then = Vec::new();
+            lazy_cond_into(&b.right, t, cx, &mut then);
+            out.push(json!({
+                "cond": lt,
+                "then": then,
+                "elsifs": [],
+                "else": vec![assign_stmt(t, str_lit("false"))],
+                "type": "If",
+            }));
+        }
+        syn::Expr::Binary(b) if matches!(b.op, syn::BinOp::Or(_)) => {
+            let lt = leaf(&b.left, cx, out);
+            let mut els = Vec::new();
+            lazy_cond_into(&b.right, t, cx, &mut els);
+            out.push(json!({
+                "cond": lt,
+                "then": vec![assign_stmt(t, str_lit("true"))],
+                "elsifs": [],
+                "else": els,
+                "type": "If",
+            }));
+        }
+        other => {
+            let lt = leaf(other, cx, out);
+            out.push(assign_stmt(t, lt));
+        }
+    }
+    cx.sc_depth.set(saved);
 }
 
 fn if_stmt(ie: &syn::ExprIf, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) -> Value {
@@ -3149,7 +3992,7 @@ fn if_stmt(ie: &syn::ExprIf, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) -> Valu
             *t
         };
         let tmp = format!("__sh2if{n}");
-        out.push(store_stmt(&tmp, value_expr(&l.expr, cx)));
+        hoist_let_subject(&tmp, &l.expr, &l.pat, cx, out);
         let cond = iflet_cond(&tmp, &l.pat, cx, out);
         let mut then = Vec::new();
         lower_block(&ie.then_branch, cx, in_fn, &mut then);
@@ -3167,10 +4010,18 @@ fn if_stmt(ie: &syn::ExprIf, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) -> Valu
         };
         return json!({"cond": cond, "then": then, "elsifs": [], "else": else_stmts, "type": "If"});
     }
-    // method-call leaves of the condition hoist to temps (If conditions
-    // evaluate once — exact); the rest is test-grammar text
-    let cond_expr = hoist_cond_calls(&ie.cond, cx, out);
-    let cond = test_call(&test_string(&cond_expr, cx));
+    // A short-circuit chain whose operand Rust might SKIP lowers to nested
+    // `if`s (exact laziness); everything else hoists its method leaves to
+    // temps (an If condition evaluates once — exact) and is test-grammar text.
+    let cond = if sc_needs_lazy(&ie.cond, cx) {
+        let t = fresh_tmp(cx, "lc");
+        cx.vars.borrow_mut().insert(t.clone(), Ty::Bool);
+        lazy_cond_into(&ie.cond, &t, cx, out);
+        test_call(&format!("${t} = \"true\""))
+    } else {
+        let cond_expr = hoist_cond_calls(&ie.cond, cx, out);
+        test_call(&test_string(&cond_expr, cx))
+    };
     let mut then = Vec::new();
     lower_block(&ie.then_branch, cx, in_fn, &mut then);
     let else_stmts: Vec<Value> = match &ie.else_branch {
@@ -3194,16 +4045,37 @@ fn if_stmt(ie: &syn::ExprIf, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) -> Valu
     json!({"cond": cond, "then": then, "elsifs": [], "else": else_stmts, "type": "If"})
 }
 
-fn while_stmt(w: &syn::ExprWhile, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) -> Value {
+fn while_stmt(w: &syn::ExprWhile, cx: &Cx, in_fn: bool, _out: &mut Vec<Value>) -> Value {
     if w.label.is_some() {
         refuse("labeled while", w.span());
     }
     // the condition's hoists are STATEMENTS that must run before the loop
-    let cond_expr = hoist_cond_calls(&w.cond, cx, out);
+    let mut pre: Vec<Value> = Vec::new();
+    let cond_expr = hoist_cond_calls(&w.cond, cx, &mut pre);
     let cond = test_call(&test_string(&cond_expr, cx));
+    let mut p: Vec<Value> = cx.pending.borrow_mut().drain(..).collect();
+    pre.append(&mut p);
     let mut body = Vec::new();
     lower_block(&w.body, cx, in_fn, &mut body);
-    json!({"cond": cond, "body": body, "type": "While"})
+    if pre.is_empty() {
+        return json!({"cond": cond, "body": body, "type": "While"});
+    }
+    // The condition RE-EVALUATES every iteration, so its hoists cannot run
+    // before the loop: emitting them there made `while v.is_empty() {
+    // v.push(1) }` test a length read once, forever — an infinite loop where
+    // rustc runs the body once. The hoists go at the TOP of the body and the
+    // loop re-checks the hoisted form each pass (an empty then-branch is the
+    // exact `if !cond { break }`, with no negation form to trust).
+    let mut b: Vec<Value> = pre;
+    b.push(json!({
+        "cond": cond,
+        "then": [],
+        "elsifs": [],
+        "else": vec![json!({"type": "Break"})],
+        "type": "If",
+    }));
+    b.extend(body);
+    json!({"cond": test_call("1 -eq 1"), "body": b, "type": "While"})
 }
 
 fn for_stmt(fl: &syn::ExprForLoop, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) -> Value {
@@ -3275,7 +4147,7 @@ fn for_stmt(fl: &syn::ExprForLoop, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) -
     // Measured on `t124_btreemap_order` (ASCII + Latin-1 + CJK keys).
     if let Some((vname, mode, order)) = map_iter_mode(&fl.expr, cx) {
         let ks = fresh_tmp(cx, "mk");
-        let keys = assoc_call("assocKeys", vec![str_lit(&vname)]);
+        let keys = assoc_call("assocKeys", vec![assoc_name_value(cx, &vname)]);
         let keys = if order == MapOrder::BTree {
             json!({
                 "type": "MethodCall",
@@ -3288,6 +4160,10 @@ fn for_stmt(fl: &syn::ExprForLoop, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) -
         };
         out.push(store_stmt(&ks, keys));
         let idx = fresh_tmp(cx, "i");
+        // a loop counter is a lifted binding: reset it at the loop, or a
+        // second CALL of this function resumes at the first call's last
+        // index and skips every iteration.
+        out.push(assign_stmt(&idx, str_lit("0")));
         let lenv = fresh_tmp(cx, "l");
         out.push(assign_stmt(&lenv, array_len_call(&ks)));
         cx.vars.borrow_mut().insert(lenv.clone(), Ty::Int);
@@ -3307,7 +4183,7 @@ fn for_stmt(fl: &syn::ExprForLoop, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) -
                 cx.vars.borrow_mut().insert(k.clone(), Ty::Str);
                 cx.vars.borrow_mut().insert(name.clone(), vt.clone());
                 body_all.push(assign_stmt(&k, elem));
-                let read = assoc_call("assocGet", vec![str_lit(&vname), get_var(&k)]);
+                let read = assoc_call("assocGet", vec![assoc_name_value(cx, &vname), get_var(&k)]);
                 if is_composite_ty(&vt) {
                     body_all.push(store_stmt(&name, read));
                 } else {
@@ -3331,7 +4207,7 @@ fn for_stmt(fl: &syn::ExprForLoop, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) -
                         cx.vars.borrow_mut().insert(vname2.clone(), vt.clone());
                         let read = assoc_call(
                             "assocGet",
-                            vec![str_lit(&vname), get_var(&kname)],
+                            vec![assoc_name_value(cx, &vname), get_var(&kname)],
                         );
                         if is_composite_ty(&vt) {
                             body_all.push(store_stmt(&vname2, read));
@@ -3392,12 +4268,13 @@ fn for_stmt(fl: &syn::ExprForLoop, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) -
                 let Some(vname) = single_path(p) else {
                     refuse("array iteration target path", p.span());
                 };
+                let vname = vname.to_string();
                 let (t, l) = match infer_ty(arr_expr, cx) {
                     Ty::Arr(Some(t), l) => (*t.clone(), l),
                     Ty::Arr(_, l) => (Ty::Unknown, l),
                     _ => (Ty::Unknown, None),
                 };
-                (vname.to_string(), t, l)
+                (vname, t, l)
             }
             // A FIELD array (`for x in &self.items`) is a record member,
             // not a store array: copy it ONCE through setVar (which
@@ -3415,18 +4292,16 @@ fn for_stmt(fl: &syn::ExprForLoop, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) -
             other => refuse("array iteration target path", other.span()),
         };
         let idx = fresh_tmp(cx, "i");
+        // a loop counter is a lifted binding: reset it at the loop, or a
+        // second CALL of this function resumes at the first call's last
+        // index and skips every iteration.
+        out.push(assign_stmt(&idx, str_lit("0")));
         let lenv = fresh_tmp(cx, "l");
         // The bound is ALWAYS a variable — the while-condition grammar
         // reads bare numbers as positionals ($3!).
         match known_len {
             Some(n) => out.push(assign_stmt(&lenv, str_lit(&n.to_string()))),
-            None => out.push(assign_stmt(
-                &lenv,
-                json!({
-                    "args": [str_lit(&vname)],
-                    "func": "arrayLen", "purity": "PureCpu", "type": "Call"
-                }),
-            )),
+            None => out.push(assign_stmt(&lenv, array_len_call(&vname))),
         }
         cx.vars.borrow_mut().insert(lenv.clone(), Ty::Int);
         cx.vars.borrow_mut().insert(idx.clone(), Ty::Int);
@@ -3446,9 +4321,19 @@ fn for_stmt(fl: &syn::ExprForLoop, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) -
                     elem_ty,
                     Ty::Struct(_) | Ty::Tuple(_) | Ty::Arr(..) | Ty::Enum(_)
                 ) {
-                    body_all.push(store_stmt(&name, elem));
+                    cx.elems.borrow_mut().insert(name.clone(), elem.clone());
                 } else {
-                    body_all.push(assign_stmt(&name, elem));
+                    cx.loop_elems.borrow_mut().insert(name.clone());
+                    cx.loop_elem_exprs.borrow_mut().insert(name.clone(), elem.clone());
+                    // v0.52: an UNPROVEN element may be an OBJECT (a record /
+                    // enum payload of a `Vec<..>` whose type the harvest could
+                    // not prove): setVar keeps the object, an Assign would
+                    // String()-coerce it away.
+                    body_all.push(if matches!(elem_ty, Ty::Unknown) {
+                        store_stmt(&name, elem)
+                    } else {
+                        assign_stmt(&name, elem)
+                    });
                 }
             }
             // `for (i, x) in v.iter().enumerate()` — the pair is never
@@ -3471,9 +4356,15 @@ fn for_stmt(fl: &syn::ExprForLoop, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) -
                             elem_ty,
                             Ty::Struct(_) | Ty::Tuple(_) | Ty::Arr(..) | Ty::Enum(_)
                         ) {
-                            body_all.push(store_stmt(&vname2, elem));
+                            cx.elems.borrow_mut().insert(vname2.clone(), elem.clone());
                         } else {
-                            body_all.push(assign_stmt(&vname2, elem));
+                            cx.loop_elems.borrow_mut().insert(vname2.clone());
+                            cx.loop_elem_exprs.borrow_mut().insert(vname2.clone(), elem.clone());
+                            body_all.push(if matches!(elem_ty, Ty::Unknown) {
+                                store_stmt(&vname2, elem)
+                            } else {
+                                assign_stmt(&vname2, elem)
+                            });
                         }
                     }
                     syn::Pat::Wild(_) => {}
@@ -3525,6 +4416,10 @@ fn for_stmt(fl: &syn::ExprForLoop, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) -
             }
         };
         let idx = fresh_tmp(cx, "i");
+        // a loop counter is a lifted binding: reset it at the loop, or a
+        // second CALL of this function resumes at the first call's last
+        // index and skips every iteration.
+        out.push(assign_stmt(&idx, str_lit("0")));
         let lenv = fresh_tmp(cx, "l");
         out.push(assign_stmt(
             &lenv,
@@ -3569,16 +4464,70 @@ fn for_stmt(fl: &syn::ExprForLoop, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) -
             "body": body_all,
         });
     }
-    // RANGES need a plain binding (a range element has no structure).
-    // `for _ in 0..n` is the SAME loop with nobody reading the counter, so it
-    // binds an unread temp: writing it is unobservable, the iteration count
-    // and order are identical.
-    let name = match fl.pat.as_ref() {
+    // CHAINED ADAPTERS: `.skip(n)` on a range — drop the first n
+    // elements. `0..10`.skip(3) is `0..7` exactly, so we rewrite the expr
+    // then fall through to the RANGES arm below (which already lowers a
+    // Range to a plain index while-loop).
+    // fl is shared; clone so we can rewrite the expression.
+    let mut flm = fl.clone();
+    if let syn::Expr::MethodCall(m) = &*flm.expr {
+        if m.method == "skip" && m.args.len() == 1 {
+            // only plain ints are exact (REFUSE > GUESS): end is an int
+            // bound already (int_literal), and n must be a literal int.
+            match &m.args[0] {
+                syn::Expr::Lit(ref l) => match &l.lit {
+                    syn::Lit::Int(li) => {
+                        let n: i64 = int_text(li)
+                            .parse()
+                            .unwrap_or_else(|_| refuse("skip count (integer literal required)", li.span()));
+                        let r = match m.receiver.as_ref() {
+                            syn::Expr::Range(rr) => rr,
+                            syn::Expr::Paren(ref p) => {
+                                // p: &ExprParen; the inner expr is p.expr
+                                // (Box<Expr>), deref it by reference (Box
+                                // is !Copy — no move).
+                                match p.expr.as_ref() {
+                                    syn::Expr::Range(ref rr_inner) => rr_inner,
+                                    _ => refuse("skip on a non-range iterator", m.receiver.span()),
+                                }
+                            }
+                            other => refuse("skip on a non-range iterator", other.span()),
+                        };
+                        let start = match &r.start {
+                            Some(e) => int_literal(e, cx),
+                            None => refuse("range without a start bound", r.span()),
+                        };
+                        let end = match &r.end {
+                            Some(e) => int_literal(e, cx),
+                            None => refuse("open-ended range in .skip", r.span()),
+                        };
+                        if start != 0 {
+                            refuse(".skip on a non-zero start bound", r.span());
+                        }
+                        if end < n {
+                            refuse(".skip counts past the end of the range", r.span());
+                        }
+                        // rewrite to 0..end-n
+                        flm.expr = Box::new(syn::parse_str::<syn::Expr>(
+                            &format!("0..{}", end - n),
+                        ).unwrap());
+                        // fall through to the RANGES match below
+                    }
+                    other => refuse(
+                        "skip count (integer literal required)",
+                        other.span(),
+                    ),
+                },
+                _ => refuse(".skip (plain integer count required)", m.span()),
+            }
+        }
+    }
+    let name = match flm.pat.as_ref() {
         syn::Pat::Ident(pi) => pi.ident.to_string(),
         syn::Pat::Wild(_) => fresh_tmp(cx, "fw"),
         _ => refuse("for-loop pattern (destructuring not supported)", fl.pat.span()),
     };
-    let (start, end, inclusive) = match &*fl.expr {
+    let (start, end, inclusive) = match &*flm.expr {
         syn::Expr::Range(r) => {
             let start = match &r.start {
                 Some(e) => int_literal(e, cx),
@@ -3595,8 +4544,14 @@ fn for_stmt(fl: &syn::ExprForLoop, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) -
             other.span(),
         ),
     };
+    // The counter's TYPE is the range's element type: `int_literal` refused
+    // anything but an integer bound, so the loop variable is an integer and
+    // its store text is that integer's decimal form. Registering it is what
+    // lets the body prove types THROUGH it (`vec![k].contains(&k)`, `k` as an
+    // arithmetic operand) instead of reading Unknown.
+    cx.vars.borrow_mut().insert(name.clone(), Ty::Int);
     let mut body = Vec::new();
-    lower_block(&fl.body, cx, in_fn, &mut body);
+    lower_block(&flm.body, cx, in_fn, &mut body);
     let end = if inclusive { end } else { end - 1 };
     json!({
         "body": body,
@@ -3610,8 +4565,10 @@ fn for_stmt(fl: &syn::ExprForLoop, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) -
 /// Where a lowered function definition came from: a free `fn` item or an
 /// inherent impl method (lowered under the mangled `Type_method` name).
 enum FnSource<'a> {
-    Free(&'a syn::ItemFn),
-    Method(String, &'a syn::ImplItemFn, String),
+    /// the MODULE PATH the fn was declared in, its item
+    Free(Vec<String>, &'a syn::ItemFn),
+    /// identity, decl, module path, impl type
+    Method(String, &'a syn::ImplItemFn, Vec<String>, String),
 }
 
 /// Flatten inline `mod` blocks into one item list (recursively). File
@@ -3625,6 +4582,30 @@ fn collect_calls_in_items(items: &[syn::Item], out: &mut HashSet<String>) {
     use syn::visit::Visit;
     struct C<'a>(&'a mut HashSet<String>);
     impl<'ast> Visit<'ast> for C<'_> {
+        // descend into function bodies so calls inside fn bodies are
+        // also collected (a demand pull must see the entry's call graph,
+        // which lives inside functions)
+        fn visit_block(&mut self, b: &'ast syn::Block) {
+            for st in &b.stmts {
+                match st {
+                    syn::Stmt::Expr(e, _) => {
+                        self.visit_expr(e);
+                        // a `{ ... }` block expression may itself contain
+                        // calls; descend into it (syn Expr::Block)
+                        if let syn::Expr::Block(b2) = e {
+                            for st in &b2.block.stmts {
+                                self.visit_stmt(st);
+                            }
+                            // blocks nested inside the entry fn's body
+                        }
+                    }
+                    _ => {
+                        syn::visit::visit_stmt(self, st);
+                    }
+                }
+            }
+        }
+
         fn visit_expr_call(&mut self, c: &'ast syn::ExprCall) {
             if let syn::Expr::Path(p) = &*c.func {
                 let segs: Vec<String> = p
@@ -3761,7 +4742,11 @@ fn item_attrs(item: &syn::Item) -> &[syn::Attribute] {
     }
 }
 
-fn flatten_items<'a>(items: &'a [syn::Item], out: &mut Vec<&'a syn::Item>) {
+fn flatten_items<'a>(
+    items: &'a [syn::Item],
+    mod_path: &[String],
+    out: &mut Vec<(Vec<String>, &'a syn::Item)>,
+) {
     for item in items {
         // `#[cfg(test)]`-gated items exist only under `cargo test`; a
         // normal build drops them exactly as rustc does — including the
@@ -3770,10 +4755,14 @@ fn flatten_items<'a>(items: &'a [syn::Item], out: &mut Vec<&'a syn::Item>) {
         if cfg_test_only(item_attrs(item)) {
             continue;
         }
-        out.push(item);
+        out.push((mod_path.to_vec(), item));
         if let syn::Item::Mod(m) = item {
             if let Some((_, inner)) = &m.content {
-                flatten_items(inner, out);
+                // an INLINE module is part of the same file but a module of
+                // its own: its items must not share the parent's identity
+                let mut child = mod_path.to_vec();
+                child.push(m.ident.to_string());
+                flatten_items(inner, &child, out);
             }
         }
     }
@@ -4042,12 +5031,9 @@ fn std_ctor_value(
 /// operation on a fn value is an indirect call, which dispatches by that
 /// name (the runtime resolves sh2.functions entries by string).
 fn fn_item_value(p: &syn::ExprPath, cx: &Cx) -> Option<Value> {
-    if p.qself.is_some() {
-        return None;
-    }
-    let last = p.path.segments.last()?.ident.to_string();
-    if cx.fns.iter().any(|f| *f == last) && p.path.segments.len() >= 2 {
-        return Some(str_lit(&last));
+    let id = resolve_fn_path(p, cx, false)?;
+    if p.path.segments.len() >= 2 {
+        return Some(str_lit(&id));
     }
     None
 }
@@ -4056,10 +5042,188 @@ fn last_len_in_fns(last: &str, cx: &Cx) -> bool {
     cx.fns.iter().any(|f| f == last)
 }
 
+/// The module a HOISTED nested fn belongs to: its parent's, found by walking
+/// the identity prefixes (a nested name is `<parent identity>__<local>`).
+fn nested_mod_path(name: &str, mod_of_ident: &HashMap<String, Vec<String>>) -> Vec<String> {
+    let mut cur = name.to_string();
+    loop {
+        if let Some(mp) = mod_of_ident.get(&cur) {
+            return mp.clone();
+        }
+        match cur.rsplit_once("__") {
+            Some((parent, _)) => cur = parent.to_string(),
+            None => return Vec::new(),
+        }
+    }
+}
+
+/// Module paths a qualified path PREFIX can name, in the order Rust resolves
+/// them: `crate` = the crate root, `self` = the current module, `super` = its
+/// parent; with no root keyword the prefix can name a CHILD of the current
+/// module or a crate-root module (the only two the flattened tree can mean).
+fn module_candidates(prefix: &[String], cur: &[String]) -> Vec<Vec<String>> {
+    let mut out: Vec<Vec<String>> = Vec::new();
+    let mut i = 0;
+    let mut base = cur.to_vec();
+    while i < prefix.len() && matches!(prefix[i].as_str(), "super" | "self" | "crate") {
+        match prefix[i].as_str() {
+            "crate" => base.clear(),
+            "self" => {}
+            _ => {
+                base.pop();
+            }
+        }
+        i += 1;
+    }
+    let rest = &prefix[i..];
+    if i > 0 {
+        // an explicitly rooted prefix names exactly one module
+        let mut p = base;
+        p.extend(rest.iter().cloned());
+        out.push(p);
+        return out;
+    }
+    let mut child = cur.to_vec();
+    child.extend(rest.iter().cloned());
+    out.push(child);
+    if !cur.is_empty() {
+        out.push(rest.to_vec());
+    }
+    out
+}
+
+/// Resolve a call target to the EXACT registered identity, or None when the
+/// path names no registered free fn. `loud` reports an ambiguous bare name
+/// as a REFUSAL (a name two modules declare cannot be picked by order); a
+/// speculative type query passes false and simply gets None.
+fn resolve_fn_path(p: &syn::ExprPath, cx: &Cx, loud: bool) -> Option<String> {
+    if p.qself.is_some() || p.path.leading_colon.is_some() {
+        return None;
+    }
+    if p.path.segments.iter().any(|s| !s.arguments.is_none()) {
+        return None;
+    }
+    let segs: Vec<String> = p
+        .path
+        .segments
+        .iter()
+        .map(|s| s.ident.to_string())
+        .collect();
+    let Some(base) = segs.last().cloned() else {
+        return None;
+    };
+    let cur = cx.cur_mod.borrow().clone();
+    if segs.len() == 1 {
+        // RUST'S ITEM LOOKUP: the current module's own declaration wins.
+        if let Some(id) = cx.mod_fns.get(&(mod_key(&cur), base.clone())) {
+            return Some(id.clone());
+        }
+        // then a `use`-imported name
+        if let Some((abs, item)) = cx.uses.get(&mod_key(&cur)).and_then(|m| m.get(&base)) {
+            if let Some(id) = cx.mod_fns.get(&(mod_key(abs), item.clone())) {
+                return Some(id.clone());
+            }
+        }
+        let cands = cx.fns_by_base.get(&base)?;
+        if cands.len() == 1 {
+            return Some(cands[0].clone());
+        }
+        if loud {
+            let mut mods: Vec<String> = cands
+                .iter()
+                .map(|id| match id.strip_prefix("__m__") {
+                    Some(rest) => rest
+                        .rsplit_once("__")
+                        .map(|(m, _)| m.replace("__", "::"))
+                        .unwrap_or_else(|| id.clone()),
+                    None => "crate root".to_string(),
+                })
+                .collect();
+            mods.sort();
+            mods.dedup();
+            refuse(
+                &format!(
+                    "call to `{base}`, which {} modules declare ({}): it is neither this \
+                     module's own item nor a `use`-imported name, so no single definition \
+                     can be picked",
+                    mods.len(),
+                    mods.join(", ")
+                ),
+                p.span(),
+            );
+        }
+        return None;
+    }
+    let prefix: Vec<String> = segs[..segs.len() - 1].to_vec();
+    for cand in module_candidates(&prefix, &cur) {
+        if let Some(id) = cx.mod_fns.get(&(mod_key(&cand), base.clone())) {
+            return Some(id.clone());
+        }
+    }
+    None
+}
+
+/// Record the bindings of one `use` tree: `use crate::x::f;` binds `f` to
+/// `x::f`, `use super::x::f as g;` binds `g`. A GLOB is not recorded — it
+/// cannot be resolved exactly, so the single-unambiguous-declaration fallback
+/// covers it and anything still ambiguous REFUSES.
+fn register_use_tree(
+    tree: &syn::UseTree,
+    absolute: bool,
+    segs: &mut Vec<String>,
+    mod_path: &[String],
+    cx: &mut Cx,
+) {
+    if absolute {
+        return; // `::std::...`: an extern-crate path, never a crate fn
+    }
+    match tree {
+        syn::UseTree::Path(p) => {
+            segs.push(p.ident.to_string());
+            register_use_tree(&p.tree, absolute, segs, mod_path, cx);
+            segs.pop();
+        }
+        syn::UseTree::Name(n) => {
+            let item = n.ident.to_string();
+            bind_use(segs, &item, &item, mod_path, cx);
+        }
+        syn::UseTree::Rename(r) => {
+            bind_use(segs, &r.ident.to_string(), &r.rename.to_string(), mod_path, cx);
+        }
+        syn::UseTree::Glob(_) => {}
+        syn::UseTree::Group(g) => {
+            for t in &g.items {
+                register_use_tree(t, absolute, segs, mod_path, cx);
+            }
+        }
+    }
+}
+
+fn bind_use(
+    segs: &[String],
+    item: &str,
+    local: &str,
+    mod_path: &[String],
+    cx: &mut Cx,
+) {
+    for cand in module_candidates(segs, mod_path) {
+        if cx
+            .mod_fns
+            .contains_key(&(mod_key(&cand), item.to_string()))
+        {
+            cx.uses
+                .entry(mod_key(mod_path))
+                .or_default()
+                .insert(local.to_string(), (cand, item.to_string()));
+            return;
+        }
+    }
+}
+
 /// Resolve a call target path to a registered lowered-name: a free fn
-/// (`f`) or an inherent impl method (`Type::method` -> `Type_method`).
-/// Returns None for anything else (unknown names, deeper paths,
-/// turbofish) — the caller refuses.
+/// (`f`, under its MODULE-QUALIFIED identity) or an inherent impl method
+/// (`Type::method` -> `Type_method`). Returns None for anything else
+/// (unknown names, unresolvable paths, turbofish) — the caller refuses.
 fn call_target(p: &syn::ExprPath, cx: &Cx) -> Option<String> {
     if p.qself.is_some() || p.path.leading_colon.is_some() {
         return None;
@@ -4091,42 +5255,35 @@ fn call_target(p: &syn::ExprPath, cx: &Cx) -> Option<String> {
             }
         }
     }
-    // exactly-2 segments: the `Type::method` mangling wins first
+    // FUNCTION IDENTITY (v0.48): the exact registration for a free fn,
+    // resolved by the CALLER'S MODULE — its own item first, then a `use`
+    // binding, then a single unambiguous declaration. An ambiguous bare name
+    // REFUSES here: an emission site is the only place that can be loud (a
+    // speculative type query asks with `loud = false` and gets None).
+    if let Some(id) = resolve_fn_path(p, cx, true) {
+        return Some(id);
+    }
+    // exactly-2 segments: the `Type::method` mangling
     if segs.len() == 2 && segs.iter().all(|s| s.arguments.is_none()) {
         let mangled = format!("{}_{}", segs[0].ident, segs[1].ident);
         if known(&mangled) {
             return Some(mangled);
         }
     }
-    // deeper crate/mod paths (`crate::transforms::builtin::f`) resolve by
-    // their LAST segment — consistent with the inline-mod flattening that
-    // already registers nested fns under their bare names
-    if segs.len() >= 2 && segs.iter().all(|s| s.arguments.is_none()) {
-        let last = segs.last().unwrap().ident.to_string();
-        if known(&last) {
-            return Some(last);
-        }
+    // A QUALIFIED path that named no module item is NOT resolved by its last
+    // segment any more: with per-module identity a namesake elsewhere is a
+    // DIFFERENT function, so picking one by spelling would be a guess (and a
+    // silent miscompile). The caller refuses "call to unknown function".
+    if segs.len() >= 2 {
         return None;
     }
     match segs.len() {
         1 if segs[0].arguments.is_none() => {
             let n = segs[0].ident.to_string();
-            if known(&n) {
-                Some(n)
-            } else {
-                // a HOISTED nested `fn` of the enclosing function — and only
-                // if it lowered (a refused definition must make every call
-                // site refuse, never emit a call to a missing function)
-                cx.fn_alias.borrow().get(&n).cloned().filter(|m| known(m))
-            }
-        }
-        2 if segs.iter().all(|s| s.arguments.is_none()) => {
-            let mangled = format!("{}_{}", segs[0].ident, segs[1].ident);
-            if known(&mangled) {
-                Some(mangled)
-            } else {
-                None
-            }
+            // a HOISTED nested `fn` of the enclosing function — and only if it
+            // lowered (a refused definition must make every call site refuse,
+            // never emit a call to a missing function)
+            cx.fn_alias.borrow().get(&n).cloned().filter(|m| known(m))
         }
         _ => None,
     }
@@ -4161,10 +5318,35 @@ fn fn_call_expr_values<I>(name: &str, args: I, func: &str, cx: &Cx) -> Value
 where
     I: IntoIterator<Item = syn::Expr>,
 {
+    let owned: Vec<syn::Expr> = args.into_iter().collect();
+    // ARGUMENT-position `&mut` readbacks (v0.47): a `&mut`-reading call is
+    // hoisted ahead of THIS call, so the temp it returns is what the argument
+    // passes. Exact only when EVERY sibling argument is a total, pure read
+    // (no call, so no effect can be reordered; no panicking form, so nothing
+    // can fire early) that does not mention a name the readback writes (Rust
+    // reads an earlier argument BEFORE the call, so it must not see the
+    // copy-out). Otherwise the argument site still REFUSES.
+    let mut hoisted: Vec<Option<Value>> = owned.iter().map(|_| None).collect();
+    for (i, a) in owned.iter().enumerate() {
+        let Some(names) = mut_readback_names(a, cx) else { continue };
+        let siblings_exact = owned.iter().enumerate().all(|(j, o)| {
+            j == i || (total_pure_cond(o, cx) && !expr_mentions_any(o, &names))
+        });
+        if !siblings_exact {
+            continue;
+        }
+        hoisted[i] = mut_readback_hoist(a, cx);
+    }
+    let elements: Vec<Value> = owned
+        .iter()
+        .zip(hoisted)
+        .enumerate()
+        .map(|(i, (a, h))| h.unwrap_or_else(|| call_arg_expr(a, i, name, cx)))
+        .collect();
     json!({
         "args": [
             str_lit(name),
-            json!({"elements": args.into_iter().enumerate().map(|(i, a)| call_arg_expr(&a, i, name, cx)).collect::<Vec<_>>(), "type": "Array"}),
+            json!({"elements": elements, "type": "Array"}),
         ],
         "func": func, "purity": "Emulable", "type": "Call"
     })
@@ -4199,6 +5381,34 @@ fn param_names(sig: &syn::Signature) -> Vec<String> {
         .collect()
 }
 
+fn param_syn_tys(sig: &syn::Signature) -> Vec<Option<syn::Type>> {
+    sig.inputs
+        .iter()
+        .map(|a| match a {
+            syn::FnArg::Typed(pt) => Some((*pt.ty).clone()),
+            syn::FnArg::Receiver(_) => None,
+        })
+        .collect()
+}
+
+/// A composite store value IS a JS object (a record, a tuple, an array, an
+/// enum payload), so a `&mut` parameter bound to it can ALIAS it — the only
+/// model that carries a callee's field / `push` writes back exactly.
+fn is_object_ty(t: &Ty) -> bool {
+    // NOT `Arr`: a nested array element is a native JS array, and the store's
+    // only array primitives SPLICE (`setArray`) — a copy that aliases it would
+    // lose a callee's `push` (measured: `5` against JS `0`), so an array
+    // element keeps refusing rather than passing a broken name.
+    matches!(t, Ty::Struct(_) | Ty::Enum(_) | Ty::Tuple(_))
+}
+
+/// The CALLEE's declared parameter type: a PROOF about the argument, not a
+/// guess — Rust rejected the call unless the argument's type matched it.
+fn callee_param_ty(callee: &str, i: usize, cx: &Cx) -> Option<Ty> {
+    let t = cx.fn_param_tys.get(callee)?.get(i)?.as_ref()?;
+    Some(ty_from_type(t, cx))
+}
+
 /// A CALL ARGUMENT. Shared borrows already erase to the value; a `&mut x`
 /// argument needs the v0.40 exactness rule:
 ///
@@ -4217,42 +5427,111 @@ fn param_names(sig: &syn::Signature) -> Vec<String> {
 /// and the caller still read 0 elements). A different name therefore
 /// REFUSES rather than silently dropping the mutation.
 fn call_arg_expr(a: &syn::Expr, idx: usize, callee: &str, cx: &Cx) -> Value {
-    let syn::Expr::Reference(r) = a else {
-        // A bare path handed to a `&mut` parameter is a REBORROW: exact only
-        // when the names match (then the caller's slot IS the callee's).
-        if let syn::Expr::Path(p) = a {
-            if let Some(n) = single_path(p) {
-                let pmut = cx
-                    .fn_param_mut
-                    .get(callee)
-                    .and_then(|m| m.get(idx))
-                    .copied()
-                    .unwrap_or(false);
-                if pmut {
-                    let same = cx
-                        .fn_params
-                        .get(callee)
-                        .and_then(|ps| ps.get(idx))
-                        .map(|p| *p == n.to_string())
+    // v0.49 REBORROW: a bare path in a `&mut` parameter position (`f(p)`
+    // inside a fn whose own `p` is `&mut T`; Rust auto-reborrows) must land
+    // in the callee's slot and come back. This has to be decided BEFORE the
+    // collection shortcut below: for a collection it would hand the callee
+    // the caller's store NAME, and a `&mut` parameter never binds its
+    // positional, so the callee would read nothing at all.
+    if !matches!(a, syn::Expr::Reference(_)) {
+        if let Some((an, ty, true)) = mut_arg_src(a, idx, callee, cx) {
+            let pn = cx
+                .fn_params
+                .get(callee)
+                .and_then(|ps| ps.get(idx))
+                .cloned()
+                .unwrap_or_default();
+            if pn == an {
+                // one name, one store location: the callee's slot IS the
+                // caller's variable, nothing to copy
+                return slot_value(cx, &pn, &ty);
+            }
+            if cx.loop_elems.borrow().contains(&an) {
+                // v0.52: the loop copied the element into a store slot, but the
+                // CALLEE's declared parameter type is a PROOF of what the
+                // element is. When it is composite the value is a JS object, so
+                // the reborrow can ALIAS the collection's own element (copy-in
+                // from the element expression, no copy-out); a whole-value
+                // write through the parameter still refuses. Without that
+                // proof the shape keeps refusing.
+                let promoted = cx.loop_elem_exprs.borrow().contains_key(&an)
+                    && callee_param_ty(callee, idx, cx)
+                        .map(|t| is_object_ty(&t))
                         .unwrap_or(false);
-                    if !same {
-                        refuse(
-                            &format!(
-                                "reborrow into `{callee}`'s parameter bound under a different \
-                                 name (only an explicit `&mut x` argument gets a readback)"
-                            ),
-                            a.span(),
-                        );
-                    }
+                                    if !promoted {
+                        refuse_loop_element_copyback(&an, callee, a, cx);
+                }
+            }
+            if cx.mut_rw.borrow().as_deref() != Some(callee) {
+                refuse(
+                    &format!(
+                        "reborrow of `{an}` into `{callee}`'s `&mut` parameter `{pn}` in a \
+                         position where the copy-in/copy-out cannot be emitted (a whole `let` \
+                         initializer, a statement-position call, a `return` value, or a \
+                         total-pure argument position)"
+                    ),
+                    a.span(),
+                );
+            }
+            return slot_value(cx, &pn, &ty);
+        }
+    }
+    // A COLLECTION argument must arrive as its ITEM ARRAY. A collection
+    // parameter binds through setArray, whose Array.isArray splice adopts the
+    // caller's real elements; a textual store read would arrive as one joined
+    // string, so the callee would iterate a non-array (or its characters).
+    {
+        // a `&mut x` argument reads the same location `x` does (references
+        // are erased), so both borrows are unwrapped here; whether it needs a
+        // copy-back is `call_mut_readback`'s decision, not this one's.
+        let (inner, mut_borrow) = match a {
+            syn::Expr::Reference(r) => (&*r.expr, r.mutability.is_some()),
+            other => (other, false),
+        };
+        if let (syn::Expr::Path(p), false) = (inner, mut_borrow) {
+            if let Some(n) = single_path(p) {
+                let n = n.to_string();
+                match infer_ty(inner, cx) {
+                    // An ARRAY argument travels as its store NAME: the runtime
+                    // `$@` rules word-split a scalar array across the
+                    // positionals (so an array VALUE cannot survive), while a
+                    // name lets the callee copy the caller's real elements.
+                    Ty::Arr(..) | Ty::List => return str_lit(&n),
+                    // An ASSOC store never travels as a value: its identity
+                    // IS its name, so the argument is the name (a parameter
+                    // handle forwards the name it already holds).
+                    Ty::Map(..) | Ty::Set(..) => return assoc_name_value(cx, &n),
+                    _ => {}
                 }
             }
         }
+        // A COMPUTED collection expression (`f(&[1, 2, 3])`): bind it under a
+        // temp NAME and pass that name, so the callee copies its elements the
+        // same way. The temp statement is queued on `pending`, which the
+        // enclosing block flushes BEFORE the call.
+        if !mut_borrow && matches!(infer_ty(inner, cx), Ty::Arr(..) | Ty::List) {
+            let t = fresh_tmp(cx, "carg");
+            let v = value_expr(inner, cx);
+            cx.pending.borrow_mut().push(expr_stmt(json!({
+                "args": [str_lit(&t), v],
+                "func": "setArray", "purity": "Emulable", "type": "Call"
+            })));
+            return str_lit(&t);
+        }
+    }
+    let syn::Expr::Reference(r) = a else {
         return value_expr(a, cx);
     };
     if r.mutability.is_none() {
         return value_expr(a, cx);
     }
-    let Some(name) = (match &*r.expr {
+    // `&mut *p` is the SAME location as `p` (references are erased), so the
+    // deref is unwrapped rather than refused (v0.49).
+    let borrowed = match &*r.expr {
+        syn::Expr::Unary(u) if matches!(u.op, syn::UnOp::Deref(_)) => &*u.expr,
+        other => other,
+    };
+    let Some(name) = (match borrowed {
         syn::Expr::Path(p) => single_path(p).map(|s| s.to_string()),
         _ => None,
     }) else {
@@ -4261,7 +5540,7 @@ fn call_arg_expr(a: &syn::Expr, idx: usize, callee: &str, cx: &Cx) -> Value {
             r.expr.span(),
         );
     };
-    let pointee = infer_ty(&r.expr, cx);
+    let pointee = infer_ty(borrowed, cx);
     let same_name = cx
         .fn_params
         .get(callee)
@@ -4274,12 +5553,13 @@ fn call_arg_expr(a: &syn::Expr, idx: usize, callee: &str, cx: &Cx) -> Value {
         // the call (v0.41), which exist for a whole `let` initializer or a
         // statement-position call — anywhere else the write would be lost,
         // so it REFUSES rather than lowering.
-        if !*cx.mut_rw.borrow() {
+        if cx.mut_rw.borrow().as_deref() != Some(callee) {
             refuse(
                 &format!(
                     "`&mut` argument to `{callee}` bound under a different name where the \
-                     readback cannot be emitted (only a whole `let` initializer or a \
-                     statement-position call)"
+                     readback cannot be emitted (only a whole `let` initializer, a \
+                     statement-position call, a `return` value, or a total-pure argument \
+                     position)"
                 ),
                 a.span(),
             );
@@ -4289,10 +5569,17 @@ fn call_arg_expr(a: &syn::Expr, idx: usize, callee: &str, cx: &Cx) -> Value {
         // argument slot only has to keep the positional numbering aligned.
         match pointee {
             Ty::Int | Ty::Str | Ty::Bool => return str_lit(""),
-            _ if arr_of_scalar(&pointee) => return str_lit(""),
+            Ty::Set(..) => return str_lit(""),
+            // a RECORD copy is a store write of the OBJECT, never a text read
+            Ty::Struct(_) | Ty::Enum(_) => return str_lit(""),
+            // v0.53: a `Vec<..>` of ANY element type is exact — the copy is
+            // `collection_copy_stmt` (a shallow element copy that REPLACES the
+            // destination's contents), so elements keep their identity and the
+            // callee's `push` is visible at the caller after the copy-out.
+            _ if matches!(pointee, Ty::Arr(..)) => return str_lit(""),
             _ => refuse(
                 "`&mut` argument of a collection type bound under a different name \
-                 (only scalars and Vec<scalar> have an exact readback)",
+                 (only scalars, Vec<..> and Set<scalar> have an exact readback)",
                 a.span(),
             ),
         }
@@ -4349,6 +5636,10 @@ fn arith_operand_needs_hoist(e: &syn::Expr) -> bool {
         }
         syn::Expr::Unary(u) => arith_operand_needs_hoist(&u.expr),
         syn::Expr::Paren(p) => arith_operand_needs_hoist(&p.expr),
+        // a SHARED borrow around a leaf is the leaf (the store has no
+        // reference layer): `a == &st.array` must hoist the field read
+        // exactly as `a == st.array` does.
+        syn::Expr::Reference(r) if r.mutability.is_none() => arith_operand_needs_hoist(&r.expr),
         syn::Expr::Field(_) | syn::Expr::Call(_) => true,
         _ => false,
     }
@@ -4484,6 +5775,24 @@ fn assoc_set_stmt(name: &str, key: Value, val: Value) -> Value {
     expr_stmt(assoc_call("assocSet", vec![str_lit(name), key, val]))
 }
 
+/// The NAME argument an associative-store op takes: a plain variable is its
+/// literal store name; a MAP/SET PARAMETER is a HANDLE on the caller's store
+/// (an assoc store is keyed by name), so its name is the runtime value the
+/// caller passed — the argument string.
+fn assoc_name_value(cx: &Cx, name: &str) -> Value {
+    match cx.map_params.borrow().get(name).cloned() {
+        Some(handle) => get_var(&handle),
+        None => str_lit(name),
+    }
+}
+
+fn assoc_len_call(cx: &Cx, name: &str) -> Value {
+    json!({
+        "type": "Call", "func": "arrayLen", "purity": "PureCpu",
+        "args": [assoc_name_value(cx, name)]
+    })
+}
+
 /// A COPY of a named array's elements (`sh2.arrayItems(name)`). Use this —
 /// never `getVar(name)` — when the value must STAY an array: the emitter
 /// inlines a store read as `sh2.vars.x ?? ""`, and the runtime stringifies
@@ -4491,14 +5800,28 @@ fn assoc_set_stmt(name: &str, key: Value, val: Value) -> Value {
 fn array_items_call(name: &str) -> Value {
     json!({
         "type": "Call", "func": "arrayItems", "purity": "PureCpu",
-        "args": [str_lit(name)]
+        "args": [str_lit(&name)]
     })
+}
+
+/// COPY a collection binding's CONTENTS into another slot — the exact
+/// replace-not-splice primitive a `&mut Vec<..>` reborrow needs (v0.53).
+///
+/// `setVar(dst, arrayItems(src))` installs a FRESH copy of the source's raw
+/// elements (the runtime maps each element as-is, so a record/enum payload
+/// keeps its object identity) — it REPLACES whatever `dst` held, where
+/// `setArray` would ADOPT/splice an argument array into the existing contents
+/// and double-count them. `arrayItems` itself is a shallow copy, so a copy-out
+/// carries the callee's `push` (and its new elements) back to the caller and
+/// never merges old and new.
+fn collection_copy_stmt(dst: &str, src: &str) -> Value {
+    store_stmt(dst, array_items_call(src))
 }
 
 fn array_len_call(name: &str) -> Value {
     json!({
         "type": "Call", "func": "arrayLen", "purity": "PureCpu",
-        "args": [str_lit(name)]
+        "args": [str_lit(&name)]
     })
 }
 
@@ -5232,7 +6555,11 @@ fn parse_collect_chain<'a>(
                         rev.push(Step::Rev);
                         node = &mc.receiver;
                     }
-                    "iter" | "iter_mut" => {
+                    // `into_iter()` consumes the container but yields the
+                    // SAME elements in the same order (`IntoIterator for Vec`
+                    // and for `BTreeSet` forward to `iter`), so it is the same
+                    // step.
+                    "iter" | "iter_mut" | "into_iter" => {
                         if !mc.args.is_empty() || mc.turbofish.is_some() {
                             return None;
                         }
@@ -5246,11 +6573,9 @@ fn parse_collect_chain<'a>(
                         let f = match &mc.args[0] {
                             syn::Expr::Closure(c) => MapFn::Closure(c),
                             syn::Expr::Path(p) => {
-                                let name = single_path(p)?.to_string();
-                                if !cx.fns.iter().any(|f| *f == name) {
-                                    return None;
-                                }
-                                MapFn::Fn(name)
+                                // the fn ITEM's identity: the emitted call must
+                                // name THIS declaration, not a namesake module's
+                                MapFn::Fn(resolve_fn_path(p, cx, false)?)
                             }
                             _ => return None,
                         };
@@ -5330,6 +6655,7 @@ fn collect_chain_stmt(
     steps: Vec<Step>,
     cx: &Cx,
     out: &mut Vec<Value>,
+    decl_ty: Option<Ty>,
 ) -> Option<Value> {
     // the SOURCE must be a plain variable holding an array
     let Some(syn::Expr::Path(sp)) = Some(src_expr) else {
@@ -5339,8 +6665,22 @@ fn collect_chain_stmt(
         refuse("iterator source path", sp.span());
     };
     let src_name = src_name.to_string();
+    // A SET source (BTreeSet/HashSet) has no ARRAY to index: its elements are
+    // the KEYS of a named assoc store. The pipeline therefore SNAPSHOTS them
+    // into a native array first — `assocKeys(src)`, SORTED for a BTree (Rust
+    // enumerates it in key order; the store keeps insertion order) — and the
+    // loop bound is the snapshot's RUNTIME length (`arrayLen`). This is the
+    // same `assocKeys(...).sort()` shape map iteration uses, and it is what
+    // makes `.iter().collect()` exact instead of refusing for a length it
+    // cannot fold.
+    let set_order = match infer_ty(src_expr, cx) {
+        Ty::Set(_, ord) => Some(ord),
+        _ => None,
+    };
     let elem0_ty = match infer_ty(src_expr, cx) {
         Ty::Arr(Some(t), _) => t.as_ref().clone(),
+        // a Set's elements ARE its keys (the store keys them by their text)
+        Ty::Set(t, _) => t.as_ref().clone(),
         _ => Ty::Unknown,
     };
 
@@ -5373,20 +6713,64 @@ fn collect_chain_stmt(
             _ => {}
         }
     }
-    let Some(bound) = known_len else {
+    // The SOURCE decides the bound:
+    //  - a proven LENGTH folds into the bound (exact, no runtime read);
+    //  - a SET has no array at all (its elements are assoc KEYS), and
+    //  - an ARRAY whose length is not proven (a parameter, or one that GREW
+    //    through `push`/`extend`) has none either —
+    // both snapshot into a native array first and bound the loop by its
+    // RUNTIME length (`arrayLen`), which is the trusted count. This is the
+    // `param-len arrays` core request, answered here rather than refused.
+    let src_is_arr = matches!(infer_ty(src_expr, cx), Ty::Arr(..));
+    if !src_is_arr && set_order.is_none() {
         refuse(
-            "iterator source length unproven (param-len arrays core request)",
+            "iterator source (only a proven array or set can be collected)",
             src_expr.span(),
         );
-    };
+    }
+    let dynamic = set_order.is_some() || known_len.is_none();
+    if dynamic && (reversed || steps.iter().any(|s| matches!(s, Step::Skip(_) | Step::Take(_)))) {
+        // rev/skip/take would need arithmetic on a runtime bound (and the
+        // snapshot order is already fixed); refuse rather than guess.
+        refuse(
+            "`rev`/`skip`/`take` on a source whose length is not proven",
+            src_expr.span(),
+        );
+    }
+    let bound: Option<u64> = if dynamic { None } else { known_len };
 
     // result type: last Map's output (or the element type)
     let mut res_ty = elem0_ty.clone();
     for step in &steps {
         match step {
             Step::Map(f) => {
+                // Rust's `map` closure parameter IS the incoming element, so
+                // bind it while typing the body: `|t| t.as_str()` must come
+                // out as String (a parameter nothing has bound yet would
+                // read Unknown and lose the type the join/call needs).
+                let incoming = res_ty.clone();
                 res_ty = match f {
-                    MapFn::Closure(c) => infer_ty(&c.body, cx),
+                    MapFn::Closure(c) => {
+                        let mut saved: Option<(String, Option<Ty>)> = None;
+                        if let Some(syn::Pat::Ident(pi)) = c.inputs.first() {
+                            let pn = pi.ident.to_string();
+                            let prev = cx.vars.borrow().get(&pn).cloned();
+                            cx.vars.borrow_mut().insert(pn.clone(), incoming);
+                            saved = Some((pn, prev));
+                        }
+                        let t = infer_ty(&c.body, cx);
+                        if let Some((pn, prev)) = saved {
+                            match prev {
+                                Some(p) => {
+                                    cx.vars.borrow_mut().insert(pn, p);
+                                }
+                                None => {
+                                    cx.vars.borrow_mut().remove(&pn);
+                                }
+                            }
+                        }
+                        t
+                    }
                     MapFn::Fn(name) => cx.fn_rets.get(name).cloned().unwrap_or(Ty::Unknown),
                 };
             }
@@ -5398,6 +6782,16 @@ fn collect_chain_stmt(
         }
     }
 
+    // A DECLARED result type (`let ls: Vec<&String> = ...collect()`) is
+    // Rust's own inference and beats what the steps could prove: a
+    // `BTreeSet::new()` source has no element type written down, so the step
+    // type comes out Unknown — and a later `ls.sort()` could then not know
+    // it is ordering strings. Only a scalar declaration is adopted (a record
+    // or composite one says nothing this frontend can read).
+    let out_ty = match decl_ty {
+        Some(Ty::Arr(Some(t), _)) if matches!(*t, Ty::Str | Ty::Int) => *t,
+        _ => res_ty.clone(),
+    };
     let idx = format!("__sh2i{}", { let mut c = cx.tmp.borrow_mut(); *c += 1; c });
     let lenv = format!("__sh2l{}", { let mut c = cx.tmp.borrow_mut(); *c += 1; c });
     let cur = format!("__sh2v{}", { let mut c = cx.tmp.borrow_mut(); *c += 1; c });
@@ -5406,11 +6800,43 @@ fn collect_chain_stmt(
     out.push(set_array_stmt(dst, vec![]));
     cx.vars.borrow_mut().insert(
         dst.to_string(),
-        Ty::Arr(Some(Box::new(res_ty.clone())), None),
+        Ty::Arr(Some(Box::new(out_ty.clone())), None),
     );
+    // The snapshot: a SET's keys (`assocKeys`, sorted first for a BTree —
+    // the order rustc's `BTreeSet::iter` yields), or an array's ELEMENTS
+    // (`arrayItems`, an element copy). Either way the loop below reads a
+    // native array under a temp, so a runtime length is all it needs.
+    let src_name = if set_order.is_some() {
+        let snap = fresh_tmp(cx, "cs");
+        let keys = assoc_call("assocKeys", vec![assoc_name_value(cx, &src_name)]);
+        let keys = if set_order == Some(MapOrder::BTree) {
+            json!({"type": "MethodCall", "object": keys, "method": "sort", "args": []})
+        } else {
+            keys
+        };
+        out.push(store_stmt(&snap, keys));
+        cx.vars.borrow_mut().insert(
+            snap.clone(),
+            Ty::Arr(Some(Box::new(elem0_ty.clone())), None),
+        );
+        snap
+    } else if dynamic {
+        let snap = fresh_tmp(cx, "ca");
+        out.push(store_stmt(&snap, array_items_call(&src_name)));
+        cx.vars.borrow_mut().insert(
+            snap.clone(),
+            Ty::Arr(Some(Box::new(elem0_ty.clone())), None),
+        );
+        snap
+    } else {
+        src_name
+    };
     out.push(assign_stmt(
         &lenv,
-        str_lit(&bound.to_string()),
+        match bound {
+            Some(b) => str_lit(&b.to_string()),
+            None => array_len_call(&src_name),
+        },
     ));
     cx.vars.borrow_mut().insert(lenv.clone(), Ty::Int);
     out.push(assign_stmt(&idx, arith_value(arith_num(0))));
@@ -5431,7 +6857,7 @@ fn collect_chain_stmt(
     let enumerated_any = steps.iter().any(|s| matches!(s, Step::Enumerate));
     let pos_ast = if reversed {
         json!({
-            "lhs": {"type": "Num", "value": bound.saturating_sub(1)},
+            "lhs": {"type": "Num", "value": bound.unwrap_or(0).saturating_sub(1)},
             "op": "-",
             "rhs": {"name": idx, "type": "Var"},
             "type": "Bin"
@@ -5440,18 +6866,29 @@ fn collect_chain_stmt(
         json!({"name": idx, "type": "Var"})
     };
     let mut loop_body = Vec::new();
+    // A COMPOSITE element (tuple/struct/enum/array) must be read RAW: the
+    // scalar index view stringifies a record, so a destructuring pattern
+    // would read empty leaves.
+    let read_key = json!({
+        "lhs": pos_ast.clone(),
+        "op": "+",
+        "rhs": {"type": "Num", "value": skip_k},
+        "type": "Bin"
+    });
+    let composite_elem = matches!(
+        elem0_ty,
+        Ty::Arr(..) | Ty::Tuple(_) | Ty::Struct(_) | Ty::Enum(_)
+    );
     loop_body.push(assign_stmt(
         &cur,
-        json!({
-            "args": [str_lit(&src_name),
-                     {"type": "Arith", "ast": {
-                        "lhs": pos_ast.clone(),
-                        "op": "+",
-                        "rhs": {"type": "Num", "value": skip_k},
-                        "type": "Bin"
-                     }}],
-            "func": "arrayIndex", "purity": "PureCpu", "type": "Call"
-        }),
+        if composite_elem {
+            raw_elem(&src_name, arith_value(read_key))
+        } else {
+            json!({
+                "args": [str_lit(&src_name), {"type": "Arith", "ast": read_key}],
+                "func": "arrayIndex", "purity": "PureCpu", "type": "Call"
+            })
+        },
     ));
     cx.vars.borrow_mut().insert(cur.clone(), elem0_ty.clone());
     for step in steps.iter().skip(1) {
@@ -5514,19 +6951,19 @@ fn collect_chain_stmt(
                         cx.vars.borrow_mut().insert(cur.clone(), v_ty);
                     }
                     (MapFn::Closure(c), _) => {
-                        let Some(syn::Pat::Ident(pi)) = c.inputs.first() else {
-                            refuse("closure parameter pattern", c.inputs.span());
-                        };
-                        let pname = pi.ident.to_string();
-                        // param adopts the INCOMING element type
+                        // params adopt the INCOMING element type; a tuple
+                        // pattern binds one element per leaf
                         let in_ty = cx
                             .vars
                             .borrow()
                             .get(&cur)
                             .cloned()
                             .unwrap_or(Ty::Unknown);
-                        cx.vars.borrow_mut().insert(pname.clone(), in_ty);
-                        loop_body.push(assign_stmt(&pname, get_var(&cur)));
+                        let pat = c
+                            .inputs
+                            .first()
+                            .unwrap_or_else(|| refuse("combinator closure without a parameter", c.span()));
+                        bind_pipeline_param(pat, &cur, &in_ty, cx, &mut loop_body);
                         let v = value_expr(&c.body, cx);
                         let v_ty = infer_ty(&c.body, cx);
                         loop_body.push(assign_stmt(&cur, v));
@@ -5550,15 +6987,14 @@ fn collect_chain_stmt(
                 // need it: `|b| *b` derefs through to the element type),
                 // then require a PROVEN bool — JS "" is falsy but Rust
                 // values are never "falsy", so guessing would diverge
-                let Some(syn::Pat::Ident(pi)) = c.inputs.first() else {
-                    refuse("closure parameter pattern", c.inputs.span());
-                };
-                let pname = pi.ident.to_string();
-                // param ADOPTS the holder's proven type (`|b| *b` derefs
-                // through to it)
+                // params ADOPT the holder's proven type (`|b| *b` derefs
+                // through to it); a tuple pattern binds one element per leaf
                 let cur_ty = cx.vars.borrow().get(&cur).cloned().unwrap_or(Ty::Unknown);
-                cx.vars.borrow_mut().insert(pname.clone(), cur_ty);
-                loop_body.push(assign_stmt(&pname, get_var(&cur)));
+                let pat = c
+                    .inputs
+                    .first()
+                    .unwrap_or_else(|| refuse("filter closure without a parameter", c.span()));
+                bind_pipeline_param(pat, &cur, &cur_ty, cx, &mut loop_body);
             if !matches!(infer_ty(&c.body, cx), Ty::Bool) {
                 refuse(
                     "filter predicate (must be a proven boolean)",
@@ -5571,11 +7007,21 @@ fn collect_chain_stmt(
                 );
                 loop_body.push(assign_stmt(&ftemp, value_expr(&c.body, cx)));
                 cx.vars.borrow_mut().insert(ftemp.clone(), Ty::Bool);
+                // A SKIPPED element still consumes one position: the trailing
+                // increment only runs on the kept path, so the skip path must
+                // advance the index itself or the loop re-reads the same
+                // element forever (t54_iter_chain hung this way).
                 loop_body.push(json!({
                     "cond": test_call(&format!("${ftemp} = \"true\"")),
                     "then": [],
                     "elsifs": [],
-                    "else": [{"type": "Continue"}],
+                    "else": [
+                        assign_stmt(
+                            &idx,
+                            arith_bin("+", arith_var(&idx), arith_num(1)),
+                        ),
+                        {"type": "Continue"}
+                    ],
                     "type": "If",
                 }));
             }
@@ -5661,15 +7107,24 @@ fn push_branch_block(
     for (i, s) in b.stmts.iter().enumerate() {
         if i + 1 == n {
             if let syn::Stmt::Expr(e, None) = s {
+                // the tail's VALUE may hoist temps (a branch value, a
+                // snapshot read): they emit BEFORE the node reading them
+                let base = cx.pending.borrow().len();
                 match target {
                     BranchTarget::Var(name) => {
-                        out.push(assign_stmt(name, value_expr(e, cx)))
+                        let node = assign_stmt(name, value_expr(e, cx));
+                        flush_pending(cx, base, out);
+                        out.push(node);
                     }
                     BranchTarget::Ret => {
-                        out.push(json!({"type": "Return", "value": value_expr(e, cx)}))
+                        let node = json!({"type": "Return", "value": value_expr(e, cx)});
+                        flush_pending(cx, base, out);
+                        out.push(node);
                     }
                     BranchTarget::Unit => {
-                        if let Some(v) = lower_expr_stmt(e, cx, in_fn, out) {
+                        let v = lower_expr_stmt(e, cx, in_fn, out);
+                        flush_pending(cx, base, out);
+                        if let Some(v) = v {
                             out.push(v);
                         }
                     }
@@ -5678,9 +7133,7 @@ fn push_branch_block(
                 continue;
             }
         }
-        if let Some(v) = lower_stmt(s, cx, in_fn, out) {
-            out.push(v);
-        }
+        lower_branch_stmt(s, cx, in_fn, out);
     }
 }
 
@@ -5712,7 +7165,14 @@ fn int_assoc_const_path(p: &syn::ExprPath) -> Option<String> {
     match name.as_str() {
         "MAX" => {
             if signed {
-                Some(((1i128 << (bits - 1)) - 1).to_string())
+                // `1i128 << 127` is i128::MIN, and `- 1` on it OVERFLOWS (a
+                // debug-build panic on `i128::MAX`); the 128-bit case is the
+                // constant itself.
+                if bits == 128 {
+                    Some(i128::MAX.to_string())
+                } else {
+                    Some(((1i128 << (bits - 1)) - 1).to_string())
+                }
             } else if bits == 128 {
                 Some(u128::MAX.to_string())
             } else {
@@ -5721,7 +7181,11 @@ fn int_assoc_const_path(p: &syn::ExprPath) -> Option<String> {
         }
         "MIN" => {
             if signed {
-                Some((-(1i128 << (bits - 1))).to_string())
+                if bits == 128 {
+                    Some(i128::MIN.to_string())
+                } else {
+                    Some((-(1i128 << (bits - 1))).to_string())
+                }
             } else {
                 Some("0".to_string())
             }
@@ -6010,6 +7474,138 @@ fn var_node(name: &str) -> Value {
 /// `for i in 0..arrayLen(arr) { assocSet(set, arr[i], "1") }`. Keying by
 /// name is why a Vec that crosses a call boundary under a new name needs
 /// this: the callee's pushes fill `<param>__set`, never the caller's set.
+/// SEED the Vec `contains` shadow set from the array that IS the binding:
+/// CLEAR it, then fill it from the array's elements. Clearing is what makes a
+/// RE-EXECUTED `let` exact (a loop-local `let v = vec![..]` must not answer
+/// membership from the previous iteration's keys), and filling from the array
+/// is what makes a LITERAL exact (`vec![1, 2, 3].contains(&2)` used to look up
+/// a set nothing had ever filled and print `false`).
+/// `v.contains(&x)` on a Vec of SCALARS at a PLAIN-VARIABLE receiver:
+/// membership is a key lookup in the parallel assoc set `<v>__set`, which
+/// `push`, `extend` and the `let` seed maintain (`shadow_seed_stmts`). Exact
+/// because the array is the only source of truth and every mutation path
+/// this frontend admits keeps the set in step with it. The lookup answers in
+/// the store's TEXT vocabulary ("false" is a real string, not a falsy JS
+/// boolean that prints as ""), so the result folds into "true"/"false"
+/// through an exact test.
+fn scalar_contains_value(m: &syn::ExprMethodCall, cx: &Cx) -> Option<Value> {
+    let recv_ty = infer_ty(&m.receiver, cx);
+    match &recv_ty {
+        Ty::Arr(Some(e), _) if matches!(**e, Ty::Str | Ty::Int) => {}
+        _ => return None,
+    }
+    if m.method != "contains" || m.args.len() != 1 {
+        return None;
+    }
+    let Some(n) = recv_var_name(&m.receiver) else {
+        // A LITERAL receiver (`vec![1, 2, 3].contains(&x)`) has its contents
+        // right there: membership is the OR-equality chain over them, exactly
+        // like the `const ARR` path (the store text of an integer literal IS
+        // its decimal form, so the string comparison is the value comparison).
+        return literal_array_contains(&m.receiver, &m.args[0], cx);
+    };
+    let needle = match &m.args[0] {
+        syn::Expr::Reference(r) => value_expr(&r.expr, cx),
+        other => value_expr(other, cx),
+    };
+    let g = fresh_tmp(cx, "h");
+    cx.pending.borrow_mut().push(assign_stmt(
+        &g,
+        assoc_call(
+            "assocGet",
+            vec![str_lit(&format!("{n}__set")), needle],
+        ),
+    ));
+    cx.vars.borrow_mut().insert(g.clone(), Ty::Str);
+    Some(cond_value(
+        "k",
+        format!("\"${g}\" != \"\""),
+        str_lit("true"),
+        str_lit("false"),
+        cx,
+    ))
+}
+
+/// `vec![..].contains(&x)` on a receiver written as a LITERAL array: the
+/// elements are known here, so membership is their OR-equality chain. Only
+/// scalar literal elements are admitted (an integer's store text is its
+/// decimal form and a string's is itself).
+fn literal_array_contains(recv: &syn::Expr, arg: &syn::Expr, cx: &Cx) -> Option<Value> {
+    let elems = array_literal_elems(recv)?;
+    if elems.is_empty() {
+        return None;
+    }
+    let mut texts: Vec<String> = Vec::new();
+    for e in &elems {
+        let text = match e {
+            syn::Expr::Lit(l) => match &l.lit {
+                syn::Lit::Int(li) => int_text(li),
+                syn::Lit::Str(s) => s.value(),
+                syn::Lit::Char(c) => c.value().to_string(),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        texts.push(text);
+    }
+    let arg_val = match arg {
+        syn::Expr::Reference(r) => &*r.expr,
+        a => a,
+    };
+    if !matches!(infer_ty(arg_val, cx), Ty::Int | Ty::Str) {
+        return None;
+    }
+    let opnd = operand(arg_val, cx, true);
+    let cond = texts
+        .iter()
+        .map(|t| format!("{opnd} = \"{t}\""))
+        .collect::<Vec<_>>()
+        .join(" -o ");
+    Some(test_call(&cond))
+}
+
+fn shadow_seed_stmts(cx: &Cx, set_name: &str, arr_name: &str) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    let ks = fresh_tmp(cx, "hk");
+    out.push(store_stmt(
+        &ks,
+        assoc_call("assocKeys", vec![str_lit(set_name)]),
+    ));
+    let i = fresh_tmp(cx, "hi");
+    let n = fresh_tmp(cx, "hn");
+    out.push(assign_stmt(&i, str_lit("0")));
+    out.push(assign_stmt(&n, array_len_call(&ks)));
+    out.push(json!({
+        "type": "While",
+        "cond": test_call(&format!("${i} -lt ${n}")),
+        "body": vec![
+            expr_stmt(assoc_call(
+                "assocDel",
+                vec![str_lit(set_name), raw_elem(&ks, var_node(&i))],
+            )),
+            assign_stmt(&i, arith_bin("+", arith_var(&i), arith_num(1))),
+        ],
+    }));
+    out.extend(shadow_fill_stmts(cx, set_name, arr_name));
+    out
+}
+
+/// `Vec::new()` / `Vec::with_capacity(n)` — a Vec that starts EMPTY here. Used
+/// only to decide that a binding needs its `contains` shadow cleared (a second
+/// execution of the same `let` would otherwise keep the first one's keys).
+fn is_empty_vec_ctor(e: &syn::Expr) -> bool {
+    let syn::Expr::Call(c) = e else { return false };
+    let syn::Expr::Path(p) = &*c.func else { return false };
+    if p.qself.is_some() || p.path.leading_colon.is_some() || p.path.segments.len() != 2 {
+        return false;
+    }
+    p.path.segments[0].ident == "Vec"
+        && matches!(
+            p.path.segments[1].ident.to_string().as_str(),
+            "new" | "with_capacity"
+        )
+}
+
 fn shadow_fill_stmts(cx: &Cx, set_name: &str, arr_name: &str) -> Vec<Value> {
     let i = fresh_tmp(cx, "sfi");
     let n = fresh_tmp(cx, "sfn");
@@ -6111,7 +7707,13 @@ fn position_unwrap_value(pos: &syn::ExprMethodCall, def: &syn::Expr, cx: &Cx) ->
     };
     let saved = cx.vars.borrow().clone();
     cx.vars.borrow_mut().insert(param.clone(), elem);
-    let cond = test_string(&body, cx);
+    // The predicate is evaluated ONCE per element, so its method/field
+    // leaves hoist INTO THE LOOP BODY (the same pre-pass an `if` runs) —
+    // `position(|a| a == &st.array)` reads a struct FIELD, which the test
+    // grammar cannot spell without the temp. Inside this loop the hoist runs
+    // exactly as often as Rust evaluates the predicate.
+    let mut pre: Vec<Value> = Vec::new();
+    let cond = test_string(&hoist_cond_calls(&body, cx, &mut pre), cx);
     *cx.vars.borrow_mut() = saved;
     let r = fresh_tmp(cx, "po");
     let i = fresh_tmp(cx, "pi");
@@ -6121,17 +7723,16 @@ fn position_unwrap_value(pos: &syn::ExprMethodCall, def: &syn::Expr, cx: &Cx) ->
         assign_stmt(&i, str_lit("0")),
         assign_stmt(&n, array_len_call(&name)),
     ];
-    let body_stmts = vec![
-        store_stmt(&param, raw_elem(&name, var_node(&i))),
-        json!({
-            "type": "If",
-            "cond": test_call(&cond),
-            "then": [store_stmt(&r, get_var(&i)), json!({"type": "Break"})],
-            "elsifs": [],
-            "else": [],
-        }),
-        assign_stmt(&i, arith_bin("+", arith_var(&i), arith_num(1))),
-    ];
+    let mut body_stmts = vec![store_stmt(&param, raw_elem(&name, var_node(&i)))];
+    body_stmts.append(&mut pre);
+    body_stmts.push(json!({
+        "type": "If",
+        "cond": test_call(&cond),
+        "then": [store_stmt(&r, get_var(&i)), json!({"type": "Break"})],
+        "elsifs": [],
+        "else": [],
+    }));
+    body_stmts.push(assign_stmt(&i, arith_bin("+", arith_var(&i), arith_num(1))));
     stmts.push(json!({
         "type": "While",
         "cond": test_call(&format!("${i} -lt ${n}")),
@@ -6258,13 +7859,221 @@ fn pow2_value(cx: &Cx, recv: &syn::Expr) -> Value {
 ///     so the caller observing the final state at return IS the borrow's
 ///     observable semantics.
 ///
-/// Only a whole `let` initializer or a statement-position call qualifies
-/// (`bind`/`stmt`), where the call is the statement's own value: the
-/// statements cannot reorder anything, so the order is Rust's. Returns
-/// `(handled, binding statement)`.
+/// Only positions that evaluate nothing observable around the call qualify:
+/// a statement-position call, a whole `let` initializer, a `return` value
+/// (v0.47), and an argument of another call whose every SIBLING is a total,
+/// pure read that cannot see the readback's writes (v0.47). Anywhere else the
+/// write would be lost or the order would change, so the argument site
+/// REFUSES rather than lowering.
+///
+/// Returns `(handled, value)`: the call's own result variable for a
+/// value-position call, None in statement position. The caller decides what
+/// to do with it (bind it, return it, pass it on).
+/// Statements that make the named assoc SET `dst` hold exactly `src`'s keys.
+/// The assoc store is keyed by NAME, so `&mut used` bound as `set` is two
+/// stores; only an explicit copy makes them the same set. `assocKeys` returns
+/// a native array SNAPSHOT, so clearing `dst` while iterating that snapshot is
+/// safe, and the rebuild leaves no stale key behind (the exactness a set needs
+/// for `is_empty`/`len`/`contains` on the next call).
+fn assoc_set_copy_stmts(cx: &Cx, dst: &str, src: &str) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    let ks = fresh_tmp(cx, "ck");
+    out.push(store_stmt(
+        &ks,
+        assoc_call("assocKeys", vec![assoc_name_value(cx, dst)]),
+    ));
+    let i = fresh_tmp(cx, "ci");
+    let n = fresh_tmp(cx, "cn");
+    out.push(assign_stmt(&i, str_lit("0")));
+    out.push(assign_stmt(&n, array_len_call(&ks)));
+    out.push(json!({
+        "type": "While",
+        "cond": test_call(&format!("${i} -lt ${n}")),
+        "body": vec![
+            expr_stmt(assoc_call(
+                "assocDel",
+                vec![assoc_name_value(cx, dst), raw_elem(&ks, var_node(&i))],
+            )),
+            assign_stmt(&i, arith_bin("+", arith_var(&i), arith_num(1))),
+        ],
+    }));
+    let sk = fresh_tmp(cx, "sk");
+    out.push(store_stmt(
+        &sk,
+        assoc_call("assocKeys", vec![assoc_name_value(cx, src)]),
+    ));
+    let j = fresh_tmp(cx, "si");
+    let m = fresh_tmp(cx, "sn");
+    out.push(assign_stmt(&j, str_lit("0")));
+    out.push(assign_stmt(&m, array_len_call(&sk)));
+    out.push(json!({
+        "type": "While",
+        "cond": test_call(&format!("${j} -lt ${m}")),
+        "body": vec![
+            assoc_set_stmt(dst, raw_elem(&sk, var_node(&j)), str_lit("1")),
+            assign_stmt(&j, arith_bin("+", arith_var(&j), arith_num(1))),
+        ],
+    }));
+    out
+}
+
+/// The CALLER-SIDE names a `&mut` readback for this call writes: every
+/// `&mut x` argument whose callee parameter is spelled differently (the
+/// copy-in into the callee's slot, the copy-out back into `x`). None when the
+/// call needs no readback (same names everywhere, or not a registered call).
+/// The caller-side LOCATION a `&mut`-parameter argument reads, plus whether
+/// the argument is a REBORROW (v0.49).
+///
+/// * `&mut x` (and `&mut *p`, the same location as `p`) — the caller named
+///   the location explicitly; the readback has been the rule since v0.41.
+/// * a bare `p` in a `&mut` parameter position — Rust AUTO-REBORROWS, so the
+///   callee's writes belong to the caller's `p`. The store keys one location
+///   per NAME, so this is exact only through the same copy-in/call/copy-out
+///   sequence. `None` when the argument is not `&mut`-shaped at all (a plain
+///   value argument, or a bare path where the parameter is not `&mut`).
+fn mut_arg_src(a: &syn::Expr, i: usize, callee: &str, cx: &Cx) -> Option<(String, Ty, bool)> {
+    match a {
+        syn::Expr::Reference(r) if r.mutability.is_some() => {
+            let inner = match &*r.expr {
+                syn::Expr::Unary(u) if matches!(u.op, syn::UnOp::Deref(_)) => &*u.expr,
+                other => other,
+            };
+            let syn::Expr::Path(ap) = inner else { return None };
+            let an = single_path(ap)?.to_string();
+            Some((an, infer_ty(inner, cx), false))
+        }
+        syn::Expr::Path(ap) => {
+            let pmut = cx
+                .fn_param_mut
+                .get(callee)
+                .and_then(|m| m.get(i))
+                .copied()
+                .unwrap_or(false);
+            if !pmut {
+                return None;
+            }
+            let an = single_path(ap)?.to_string();
+            Some((an, infer_ty(a, cx), true))
+        }
+        _ => None,
+    }
+}
+
+/// The POSITIONAL an A1 call receives for a `&mut` parameter. The callee never
+/// binds it — the readback wrote its slot — so this is only a placeholder;
+/// giving it the CALLEE's own slot keeps it from being a stale read of the
+/// caller's variable in a shape the callee might still touch.
+fn slot_value(cx: &Cx, pn: &str, ty: &Ty) -> Value {
+    match ty {
+        Ty::Arr(..) | Ty::List => str_lit(pn),
+        Ty::Map(..) | Ty::Set(..) => assoc_name_value(cx, pn),
+        _ => get_var(pn),
+    }
+}
+
+fn mut_readback_names(e: &syn::Expr, cx: &Cx) -> Option<Vec<String>> {
+    let syn::Expr::Call(c) = e else { return None };
+    let syn::Expr::Path(p) = &*c.func else { return None };
+    let callee = resolve_fn_path(p, cx, false)
+        .or_else(|| single_path(p).map(|s| s.to_string()))?;
+    let params = cx.fn_params.get(&callee)?;
+    let mut names: Vec<String> = Vec::new();
+    for (i, a) in c.args.iter().enumerate() {
+        let Some(pn) = params.get(i) else { continue };
+        let Some((an, _, reb)) = mut_arg_src(a, i, &callee, cx) else { continue };
+        // a handle has no store slot, so the same NAME is not the same location
+        let handle = reb
+            && (cx.elems.borrow().contains_key(&an)
+                || (cx.loop_elems.borrow().contains(&an)
+                    && cx.loop_elem_exprs.borrow().contains_key(&an)
+                    && callee_param_ty(&callee, i, cx)
+                        .map(|t| is_object_ty(&t))
+                        .unwrap_or(false)));
+        if *pn == an && !handle {
+            continue;
+        }
+        names.push(an);
+    }
+    if names.is_empty() {
+        None
+    } else {
+        Some(names)
+    }
+}
+
+/// Does `e` read any of `names`? CONSERVATIVE: an expression form this walk
+/// does not know counts as a mention, so the answer is only ever used to KEEP
+/// a refusal (a sibling argument that can see a readback write must not be
+/// reordered past it).
+fn refuse_loop_element_copyback(an: &str, callee: &str, e: &syn::Expr, cx: &Cx) {
+    refuse(
+        &format!(
+            "reborrow of `{an}`, a `for`-loop element: the loop COPIES the element into a store slot, so a write through `{callee}` cannot be carried back to the element (only a record element has a location)"
+        ),
+        e.span(),
+    );
+}
+
+fn expr_mentions_any(e: &syn::Expr, names: &[String]) -> bool {
+    match e {
+        syn::Expr::Path(p) => single_path(p)
+            .map(|i| {
+                let n = i.to_string();
+                names.iter().any(|x| *x == n)
+            })
+            .unwrap_or(true),
+        syn::Expr::Lit(_) => false,
+        syn::Expr::Paren(p) => expr_mentions_any(&p.expr, names),
+        syn::Expr::Group(g) => expr_mentions_any(&g.expr, names),
+        syn::Expr::Unary(u) => expr_mentions_any(&u.expr, names),
+        syn::Expr::Binary(b) => {
+            expr_mentions_any(&b.left, names) || expr_mentions_any(&b.right, names)
+        }
+        syn::Expr::Cast(c) => expr_mentions_any(&c.expr, names),
+        syn::Expr::Field(f) => expr_mentions_any(&f.base, names),
+        syn::Expr::Index(i) => {
+            expr_mentions_any(&i.expr, names) || expr_mentions_any(&i.index, names)
+        }
+        syn::Expr::Reference(r) => expr_mentions_any(&r.expr, names),
+        syn::Expr::Tuple(t) => t.elems.iter().any(|x| expr_mentions_any(x, names)),
+        syn::Expr::Array(a) => a.elems.iter().any(|x| expr_mentions_any(x, names)),
+        _ => true,
+    }
+}
+
+/// A `&mut`-reading call in a position whose readback is exact by HOISTING:
+/// the whole copy-in / call / copy-out sequence is queued on `pending`, which
+/// the enclosing statement flushes BEFORE itself, and the expression becomes
+/// the call's own result temp.
+///
+/// Used for a `return` value (nothing else in the statement evaluates before
+/// the call) and for an argument of another call whose siblings are proven
+/// total, pure reads (see the guard in `fn_call_expr_values`).
+fn mut_readback_hoist(e: &syn::Expr, cx: &Cx) -> Option<Value> {
+    mut_readback_names(e, cx)?;
+    let mut seq: Vec<Value> = Vec::new();
+    let (done, v) = call_mut_readback(e, cx, &mut seq, false);
+    if !done {
+        return None;
+    }
+    cx.pending.borrow_mut().extend(seq);
+    v
+}
+
+/// One `&mut` argument whose writes must reach the caller: the caller-side
+/// name, the callee's parameter, the shape, and — when the argument is a
+/// `cx.elems` handle rather than a store slot — the ELEMENT expression that
+/// IS its location.
+struct Readback {
+    an: String,
+    pn: String,
+    ty: Ty,
+    reb: bool,
+    elem: Option<Value>,
+}
+
 fn call_mut_readback(
     e: &syn::Expr,
-    bind: Option<&str>,
     cx: &Cx,
     out: &mut Vec<Value>,
     stmt: bool,
@@ -6275,42 +8084,135 @@ fn call_mut_readback(
     let syn::Expr::Path(p) = &*c.func else {
         return (false, None);
     };
-    let Some(callee) = single_path(p).map(|s| s.to_string()) else {
+    // the callee's IDENTITY (v0.48): per-module, so the parameter list read
+    // here is THIS declaration's, never a namesake module's
+    let Some(callee) = resolve_fn_path(p, cx, false)
+        .or_else(|| single_path(p).map(|s| s.to_string()))
+    else {
         return (false, None);
     };
     let Some(params) = cx.fn_params.get(&callee).cloned() else {
         return (false, None);
     };
-    let mut rw: Vec<(String, String, Ty)> = Vec::new();
+    let mut rw: Vec<Readback> = Vec::new();
     for (i, a) in c.args.iter().enumerate() {
-        let syn::Expr::Reference(r) = a else { continue };
-        if r.mutability.is_none() {
-            continue;
-        }
-        let syn::Expr::Path(ap) = &*r.expr else { continue };
-        let Some(an) = single_path(ap).map(|s| s.to_string()) else {
+        let Some(pn) = params.get(i).cloned() else { continue };
+        let Some((an, ty, reb)) = mut_arg_src(a, i, &callee, cx) else {
             continue;
         };
-        let Some(pn) = params.get(i).cloned() else { continue };
-        if pn == an {
-            continue; // the same name IS the same location: nothing to copy
+        // A `cx.elems` HANDLE (a loop element, a match-bound field, an
+        // aliasing `let`) has NO store slot: reading the name inlines the
+        // element expression instead. So `pn == an` is NOT "the same
+        // location" for it — the callee's slot must still be filled, or it
+        // reads an empty store slot (v0.49).
+        let mut elem = if reb {
+            cx.elems.borrow().get(&an).cloned()
+        } else {
+            None
+        };
+        let mut ty = ty;
+        if reb {
+            // v0.52 ELEMENT-TYPE PROOF: the callee's declared parameter type
+            // IS the argument's type (Rust checked it). A composite type is a
+            // JS object, so the reborrow ALIASES it instead of copying: the
+            // loop element becomes a handle (copy-in from the element
+            // expression, no copy-out, whole-value writes still refused), and
+            // a handle whose own type was unproven takes the proven type so
+            // the exactness gate can accept it.
+            if let Some(pty) = callee_param_ty(&callee, i, cx).filter(is_object_ty) {
+                if elem.is_none() {
+                    if let Some(el) = cx.loop_elem_exprs.borrow().get(&an).cloned() {
+                        elem = Some(el);
+                        ty = pty;
+                    }
+                } else if !is_object_ty(&ty) {
+                    ty = pty;
+                }
+            }
         }
-        rw.push((an, pn, infer_ty(&r.expr, cx)));
+        if elem.is_none() && pn == an {
+            continue; // one name, one store location: nothing to copy
+        }
+        rw.push(Readback { an, pn, ty, reb, elem });
     }
     if rw.is_empty() {
         return (false, None);
     }
+    // EXACTNESS GATE. Two families, each with a proof and nothing else:
+    //
+    // * a STORE location (a parameter, a `let`) — the copies are NAME-keyed
+    //   and exact for a scalar, a `Vec<scalar>` and a `Set<scalar>`. A record
+    //   / Map / tuple / Option bound under a different name has no copy this
+    //   frontend has pinned as exact, and the scalar default would silently
+    //   copy the wrong thing.
+    // * a HANDLE (an element expression) — the value IS the JS object, so the
+    //   copy-in aliases the caller's object (a field or container write
+    //   through the callee is the caller's write) and no copy-out is needed:
+    //   a WHOLE-value write through the parameter (`*p = ..`) does not lower
+    //   at all ("write through a `&mut` collection reference"). A scalar
+    //   element has no such backing location, so it refuses.
+    for r in &rw {
+        let exact = if r.elem.is_some() {
+            matches!(r.ty, Ty::Struct(_) | Ty::Enum(_) | Ty::Tuple(_) | Ty::Arr(..))
+        } else {
+            // v0.53: a `Vec<..>` store location is exact for ANY element type.
+            // The copy is a shallow element copy through `arrayItems` +
+            // `setVar` (collection_copy_stmt): elements keep their identity and
+            // the destination's contents are REPLACED, so a callee's `push`
+            // comes back on the copy-out and nothing is spliced twice. The old
+            // `arr_of_scalar` rule was a guess that a copy would drop a push —
+            // measured false (`t170`, `t177`).
+            matches!(r.ty, Ty::Int | Ty::Str | Ty::Bool | Ty::Unknown)
+                || matches!(r.ty, Ty::Arr(..))
+                || matches!(r.ty, Ty::Set(..) | Ty::Struct(_) | Ty::Enum(_))
+        };
+        if r.reb && r.elem.is_none() && cx.loop_elems.borrow().contains(&r.an) {
+            refuse_loop_element_copyback(&r.an, &callee, e, cx);
+        }
+        if !exact {
+            let an = &r.an;
+            refuse(
+                &if r.elem.is_some() {
+                    format!(
+                        "reborrow of `{an}` into `{callee}`: a loop element that is not a \
+                         record has no location this frontend can carry a write back to \
+                         (only a record element aliases exactly)"
+                    )
+                } else {
+                    format!(
+                        "{} `{an}` into `{callee}` bound under a different name where no \
+                         exact location copy exists (only scalars, Vec<scalar> and Set<scalar> \
+                         have one)",
+                        if r.reb { "reborrow of" } else { "`&mut` argument" }
+                    )
+                },
+                e.span(),
+            );
+        }
+    }
     // COPY-IN: write the callee's slot from the caller's location. A `&mut`
     // parameter is not bound from its positional at all, so this is the only
     // write that puts the caller's value where the callee reads it.
-    for (an, pn, ty) in &rw {
-        if matches!(ty, Ty::Arr(..)) {
-            out.push(assign_stmt(pn, array_items_call(an)));
-            for s in shadow_fill_stmts(cx, &format!("{pn}__set"), an) {
-                out.push(s);
+    for r in &rw {
+        let (an, pn, ty) = (&r.an, &r.pn, &r.ty);
+        if let Some(el) = &r.elem {
+            // the element VALUE (an object for a record): setVar keeps the
+            // reference, so the callee's object is the caller's object
+            out.push(store_stmt(pn, el.clone()));
+            continue;
+        }
+        match ty {
+            Ty::Arr(..) => {
+                out.push(collection_copy_stmt(pn, an));
+                for s in shadow_fill_stmts(cx, &format!("{pn}__set"), an) {
+                    out.push(s);
+                }
             }
-        } else {
-            out.push(assign_stmt(pn, get_var(an)));
+            Ty::Set(..) => out.extend(assoc_set_copy_stmts(cx, pn, an)),
+            // a RECORD copy is a store write of the OBJECT (setVar); an
+            // Assign would String()-coerce the payload away
+            Ty::Struct(_) | Ty::Enum(_) => out.push(store_stmt(pn, get_var(an))),
+            _ => out.push(assign_stmt(pn, get_var(an))),
         }
     }
     if !stmt {
@@ -6326,25 +8228,41 @@ fn call_mut_readback(
             );
         }
     }
-    let saved = cx.mut_rw.replace(true);
+    let saved = cx.mut_rw.replace(Some(callee.clone()));
+    let base = cx.pending.borrow().len();
     let call_v = fn_call_expr(&callee, &c.args, if stmt { "fnCall" } else { "fnValue" }, cx);
+    // What the ARGUMENT lowering hoisted for this call (a computed collection
+    // argument is bound under a temp NAME) must run BEFORE the call that reads
+    // its temp — otherwise the callee copies from an unset name.
+    let mut arg_hoists: Vec<Value> = cx.pending.borrow_mut().split_off(base);
     cx.mut_rw.replace(saved);
+    out.append(&mut arg_hoists);
     let t = fresh_tmp(cx, "mr");
     out.push(if stmt { expr_stmt(call_v) } else { assign_stmt(&t, call_v) });
-    for (an, pn, ty) in rw {
-        if matches!(ty, Ty::Arr(..)) {
-            out.push(assign_stmt(&an, array_items_call(&pn)));
-            for s in shadow_fill_stmts(cx, &format!("{an}__set"), &an) {
-                out.push(s);
+    for r in rw {
+        // an ELEMENT handle needs no copy-out: the callee mutated the very
+        // object the caller's element holds (and a whole-value write through
+        // the parameter cannot lower), so the element expression stays right
+        if r.elem.is_some() {
+            continue;
+        }
+        let (an, pn, ty) = (r.an, r.pn, r.ty);
+        match ty {
+            Ty::Arr(..) => {
+                out.push(collection_copy_stmt(&an, &pn));
+                for s in shadow_fill_stmts(cx, &format!("{an}__set"), &an) {
+                    out.push(s);
+                }
             }
-        } else {
-            out.push(assign_stmt(&an, get_var(&pn)));
+            Ty::Set(..) => out.extend(assoc_set_copy_stmts(cx, &an, &pn)),
+            Ty::Struct(_) | Ty::Enum(_) => out.push(store_stmt(&an, get_var(&pn))),
+            _ => out.push(assign_stmt(&an, get_var(&pn))),
         }
     }
     if stmt {
         (true, None)
     } else {
-        (true, Some(assign_stmt(bind.unwrap_or(""), var_node(&t))))
+        (true, Some(var_node(&t)))
     }
 }
 
@@ -6467,7 +8385,18 @@ fn destructure(
                     }
                     other => {
                         let ft = fresh_tmp(cx, "o");
-                        binds.push(store_stmt(&ft, get_var(temp)));
+                        // The payload of `Some(..)` can be a TUPLE (or a fixed
+                        // slice): its store form is an ARRAY, and a plain
+                        // `getVar` read arrives as the JOINED TEXT (`"1 2"`),
+                        // so the element binds would all answer nothing.
+                        // `arrayItems` copies the elements themselves, and
+                        // `setVar` re-registers them under the temp.
+                        let payload = if matches!(other, syn::Pat::Tuple(_) | syn::Pat::Slice(_)) {
+                            array_items_call(temp)
+                        } else {
+                            get_var(temp)
+                        };
+                        binds.push(store_stmt(&ft, payload));
                         Some(match destructure(&ft, other, cx, pre, binds) {
                             Some(ic) => format!("{c} -a {ic}"),
                             None => c,
@@ -6669,39 +8598,76 @@ fn match_value_node(
             syn::Expr::Block(blk) => {
                 push_branch_block(&blk.block, target, cx, in_fn, &mut then)
             }
-            body_e => match target {
-                BranchTarget::Var(name) => {
-                    // `let x = match .. { _ => return None }`: the arm
-                    // RETURNS; the assignment never runs on that path.
-                    if let syn::Expr::Return(r) = body_e {
-                        let v = match &r.expr {
-                            Some(e) => value_expr(e, cx),
-                            None => serde_json::Value::Null,
-                        };
-                        then.push(json!({"type": "Return", "value": v}));
-                    } else {
-                        then.push(assign_stmt(name, value_expr(body_e, cx)));
+            body_e => {
+                let base = cx.pending.borrow().len();
+                // v0.51: a MATCH-ARM BODY is a STATEMENT POSITION. The arm
+                // owns a statement list (`then`: the pattern's bindings, the
+                // guard, the body) that runs before the arm's value, and the
+                // pattern's bindings are in scope there — so a `&mut`
+                // readback can be hoisted INTO the arm: copy-in (from the
+                // element expression or the store slot), the call, the
+                // copy-out, then the call's result temp as the arm's value.
+                // Before this, `IrStmt::Redirect { inner, .. } => f(inner)`
+                // refused with "a position where the copy-in/copy-out cannot
+                // be emitted" although the arm is a perfect place to emit it.
+                let mut arm_rb: Option<Value> = None;
+                // The UNIT target already lowers the body as a statement and
+                // emits its own readback; running it here too would emit the
+                // call TWICE (measured: a Vec push inside an arm reported
+                // length 4 instead of 3).
+                let unit_arm = matches!(target, BranchTarget::Unit);
+                if !unit_arm
+                    && mut_readback_names(body_e, cx)
+                    .map(|n| !n.is_empty())
+                    .unwrap_or(false)
+                {
+                    let (done, v) = call_mut_readback(body_e, cx, &mut then, false);
+                    if done {
+                        arm_rb = v;
                     }
                 }
-                BranchTarget::Ret => {
-                    // `PAT => return None` in a value match: the arm's own
-                    // return IS the tail (never wrap it in a second Return).
-                    if let syn::Expr::Return(r) = body_e {
-                        let v = match &r.expr {
-                            Some(e) => value_expr(e, cx),
-                            None => serde_json::Value::Null,
-                        };
-                        then.push(json!({"type": "Return", "value": v}));
-                    } else {
-                        then.push(json!({"type": "Return", "value": value_expr(body_e, cx)}));
+                let node = match target {
+                    BranchTarget::Var(name) => {
+                        // `let x = match .. { _ => return None }`: the arm
+                        // RETURNS; the assignment never runs on that path.
+                        if let syn::Expr::Return(r) = body_e {
+                            let v = match &r.expr {
+                                Some(e) => value_expr(e, cx),
+                                None => serde_json::Value::Null,
+                            };
+                            Some(json!({"type": "Return", "value": v}))
+                        } else {
+                            let v = match arm_rb {
+                                Some(v) => v,
+                                None => value_expr(body_e, cx),
+                            };
+                            Some(assign_stmt(name, v))
+                        }
                     }
-                }
-                BranchTarget::Unit => {
-                    if let Some(v) = lower_expr_stmt(body_e, cx, in_fn, &mut then) {
-                        then.push(v);
+                    BranchTarget::Ret => {
+                        // `PAT => return None` in a value match: the arm's
+                        // own return IS the tail (never wrap it twice).
+                        if let syn::Expr::Return(r) = body_e {
+                            let v = match &r.expr {
+                                Some(e) => value_expr(e, cx),
+                                None => serde_json::Value::Null,
+                            };
+                            Some(json!({"type": "Return", "value": v}))
+                        } else {
+                            let v = match arm_rb {
+                                Some(v) => v,
+                                None => value_expr(body_e, cx),
+                            };
+                            Some(json!({"type": "Return", "value": v}))
+                        }
                     }
+                    BranchTarget::Unit => lower_expr_stmt(body_e, cx, in_fn, &mut then),
+                };
+                flush_pending(cx, base, &mut then);
+                if let Some(node) = node {
+                    then.push(node);
                 }
-            },
+            }
         }
         // `PAT if GUARD => body`: the pattern's bindings are in scope, so the
         // guard becomes a nested If whose FALSE branch is the remaining
@@ -6833,10 +8799,7 @@ fn quantifier_stmts(
             "func": "listLen", "purity": "PureCpu", "type": "Call"
         })
     } else {
-        json!({
-            "args": [str_lit(&id)],
-            "func": "arrayLen", "purity": "PureCpu", "type": "Call"
-        })
+        array_len_call(&id)
     };
     out.push(assign_stmt(&n, len_expr));
     out.push(assign_stmt(&i, str_lit("0")));
@@ -6899,6 +8862,22 @@ fn hoist_cond_calls(e: &syn::Expr, cx: &Cx, out: &mut Vec<Value>) -> syn::Expr {
         syn::Expr::MethodCall(_) if quantifier_parts(e, cx).is_some() => {
             let (all, src, cl) = quantifier_parts(e, cx)
                 .unwrap_or_else(|| refuse("quantifier", e.span()));
+            // A quantifier RUNS A LOOP: under `&&`/`||` Rust may skip it, so
+            // hoisting is exact only when the closure is a total pure
+            // predicate (`.all(|c| c.is_ascii_digit())`) — a closure that
+            // calls a user function could have effects Rust skips.
+            if cx.sc_depth.get() > 0 {
+                let pure = quantifier_closure_body(cl)
+                    .map(|b| total_pure_cond(&b, cx))
+                    .unwrap_or(false);
+                if !pure {
+                    refuse(
+                        "`any`/`all` with an effectful closure inside a short-circuit chain \
+                         (Rust skips the loop; a hoisted loop would always run)",
+                        e.span(),
+                    );
+                }
+            }
             let r = quantifier_stmts(all, src, cl, cx, out);
             syn::parse_str::<syn::Expr>(&r)
                 .unwrap_or_else(|_| refuse("temporary name", e.span()))
@@ -6915,13 +8894,7 @@ fn hoist_cond_calls(e: &syn::Expr, cx: &Cx, out: &mut Vec<Value>) -> syn::Expr {
             .or_else(|| static_guard(&m.receiver, cx).map(|(s, _)| s));
             match (recv_ty, name.clone()) {
                 (Ty::Arr(_, _), Some(vname)) => {
-                    out.push(assign_stmt(
-                        "__sh2e",
-                        json!({
-                            "args": [str_lit(&vname)],
-                            "func": "arrayLen", "purity": "PureCpu", "type": "Call"
-                        }),
-                    ));
+                    out.push(assign_stmt("__sh2e", array_len_call(&vname)));
                     cx.vars.borrow_mut().insert("__sh2e".to_string(), Ty::Int);
                     syn::parse_str::<syn::Expr>("__sh2e == 0")
                         .unwrap_or_else(|_| refuse("temporary name", e.span()))
@@ -6978,7 +8951,7 @@ fn hoist_cond_calls(e: &syn::Expr, cx: &Cx, out: &mut Vec<Value>) -> syn::Expr {
                 _ => refuse("is_empty on unproven receiver", m.method.span()),
             }
         }
-        // a method ON a static guard (`X.lock().unwrap().contains(&k)`):
+        // A method ON a static guard (`X.lock().unwrap().contains(&k)`):
         // the store operation evaluates ONCE into a temp, so the condition
         // stays a plain test on that temp
         syn::Expr::MethodCall(m) if static_guard(&m.receiver, cx).is_some() => {
@@ -7005,6 +8978,15 @@ fn hoist_cond_calls(e: &syn::Expr, cx: &Cx, out: &mut Vec<Value>) -> syn::Expr {
                 .unwrap_or(false) =>
         {
             let (subj, pat, guard) = parse_matches_args(m.mac.tokens.clone(), m.span());
+            // the subject is evaluated ONCE here; under a short-circuit chain
+            // Rust may skip it, so only a total pure subject may hoist
+            if cx.sc_depth.get() > 0 && !total_pure_cond(&subj, cx) {
+                refuse(
+                    "`matches!` subject inside a short-circuit chain (Rust skips it; \
+                     a hoisted evaluation would always run)",
+                    subj.span(),
+                );
+            }
             // `matches!` is an IF-LET in disguise: destructure the subject
             // once, bind the pattern's names, then test the optional guard
             // against those bindings. Exact for If (evaluated once).
@@ -7038,6 +9020,18 @@ fn hoist_cond_calls(e: &syn::Expr, cx: &Cx, out: &mut Vec<Value>) -> syn::Expr {
             syn::parse_str::<syn::Expr>(&r)
                 .unwrap_or_else(|_| refuse("temporary name", e.span()))
         }
+        // An INDEX read under `&&`/`||` is excluded: `v[i]` can panic out of
+        // range, and Rust's short-circuit would never have evaluated it. A
+        // FIELD of a plain value is a total read and still hoists below.
+        syn::Expr::Index(_) | syn::Expr::Field(_)
+            if cx.sc_depth.get() > 0 && !total_pure_cond(e, cx) =>
+        {
+            refuse(
+                "index read inside a short-circuit chain (a hoisted read can panic \
+                 where Rust's short-circuit never evaluated it)",
+                e.span(),
+            );
+        }
         // An INDEX or FIELD read in a condition (`v[i] == "x"`,
         // `self.kind == "A::B"`): the test grammar reads only $vars, so
         // snapshot the value ONCE into a temp that carries its proven type
@@ -7070,6 +9064,18 @@ fn hoist_cond_calls(e: &syn::Expr, cx: &Cx, out: &mut Vec<Value>) -> syn::Expr {
             cx.vars.borrow_mut().insert(t.clone(), Ty::Bool);
             syn::parse_str::<syn::Expr>(&t)
                 .unwrap_or_else(|_| refuse("temporary name", e.span()))
+        }
+        // A METHOD CALL under `&&`/`||`: Rust skips the right operand when
+        // the left decides the answer, so hoisting it always would run where
+        // Rust did not. Exact only for a TOTAL PURE read (no effect, no panic
+        // path) — `if a && s.is_empty()` — which is indistinguishable from
+        // the lazy evaluation; anything else refuses loudly.
+        syn::Expr::MethodCall(m) if cx.sc_depth.get() > 0 && !total_pure_cond(e, cx) => {
+            refuse(
+                "method call inside a short-circuit chain (Rust skips it; \
+                 a hoisted call would always run)",
+                m.method.span(),
+            );
         }
         syn::Expr::MethodCall(m) => {
             let v = value_expr(e, cx);
@@ -7335,6 +9341,92 @@ fn as_closure(e: &syn::Expr) -> &syn::ExprClosure {
     }
 }
 
+/// A closure parameter PATTERN's leaf bindings, in order: a plain name
+/// binds the WHOLE argument (`None`); a tuple of plain names binds its
+/// elements by position (`Some(k)` — a Rust tuple is the store's native
+/// array). Anything else (`&`/`mut` refs, subpatterns, struct/slice
+/// patterns) is not representable and refuses.
+fn closure_param_leaves(pat: &syn::Pat) -> Vec<(syn::Ident, Option<usize>)> {
+    match pat {
+        syn::Pat::Ident(pi) if pi.by_ref.is_none() && pi.subpat.is_none() => {
+            vec![(pi.ident.clone(), None)]
+        }
+        syn::Pat::Tuple(tp) => {
+            let mut leaves = Vec::new();
+            for (k, sub) in tp.elems.iter().enumerate() {
+                let syn::Pat::Ident(pi) = sub else {
+                    refuse(
+                        "closure parameter pattern (only a plain name or a tuple of plain names is representable)",
+                        sub.span(),
+                    );
+                };
+                if pi.by_ref.is_some() || pi.subpat.is_some() {
+                    refuse("closure parameter pattern", pi.span());
+                }
+                leaves.push((pi.ident.clone(), Some(k)));
+            }
+            leaves
+        }
+        other => refuse(
+            "closure parameter pattern (only a plain name or a tuple of plain names is representable)",
+            other.span(),
+        ),
+    }
+}
+
+/// A combinator closure's single parameter pattern (`None` for `||`).
+/// `move`/async closures and two-parameter closures are not representable.
+fn closure_param(cl: &syn::ExprClosure) -> Option<&syn::Pat> {
+    if cl.asyncness.is_some() || cl.movability.is_some() || cl.capture.is_some() {
+        refuse(
+            "`move`/async combinator closure (capture semantics differ from an inlined body)",
+            cl.span(),
+        );
+    }
+    if cl.inputs.len() > 1 {
+        refuse(
+            "combinator closure with two parameters",
+            cl.inputs[1].span(),
+        );
+    }
+    cl.inputs.first()
+}
+
+/// Bind a pipeline closure's parameter pattern against the ELEMENT held in
+/// `cur`: a plain name takes the element, a tuple binds one element per
+/// leaf. Appends the bindings to `body`.
+fn bind_pipeline_param(
+    pat: &syn::Pat,
+    cur: &str,
+    in_ty: &Ty,
+    cx: &Cx,
+    body: &mut Vec<Value>,
+) {
+    for (ident, pos) in closure_param_leaves(pat) {
+        let pname = ident.to_string();
+        let val = match pos {
+            None => get_var(cur),
+            Some(k) => tuple_elem(cur, k),
+        };
+        body.push(assign_stmt(&pname, val));
+        cx.vars
+            .borrow_mut()
+            .insert(pname, closure_leaf_ty(in_ty, pos));
+    }
+}
+
+/// The store type of one closure parameter leaf: a plain name takes the
+/// incoming type, a tuple element reads one element of the tuple-array.
+fn closure_leaf_ty(arg_ty: &Ty, pos: Option<usize>) -> Ty {
+    match pos {
+        None => arg_ty.clone(),
+        Some(_) => match arg_ty {
+            Ty::Arr(Some(t), _) => (**t).clone(),
+            _ => Ty::Unknown,
+        },
+    }
+}
+
 /// Inline a combinator closure: bind its parameter to a FRESH store temp
 /// and return (temp, renamed body). `move`/async closures, patterns,
 /// bodies that rebind the parameter and bodies using `?` refuse.
@@ -7354,18 +9446,19 @@ fn inline_closure(cl: &syn::ExprClosure, arg_ty: Ty, cx: &Cx) -> (String, syn::E
         );
     }
     let name = fresh_tmp(cx, "c");
-    match cl.inputs.len() {
-        0 => (name, body),
-        1 => {
-            let syn::Pat::Ident(pi) = &cl.inputs[0] else {
-                refuse(
-                    "closure parameter pattern (only a plain name is representable)",
-                    cl.inputs[0].span(),
-                );
-            };
-            if pi.by_ref.is_some() || pi.subpat.is_some() {
-                refuse("closure parameter pattern", pi.span());
-            }
+    let Some(pat) = closure_param(cl) else {
+        return (name, body);
+    };
+    match pat {
+        // A TUPLE parameter destructures ELEMENTS, which only the collection
+        // pipeline has (each element arrives as a raw element read). Here the
+        // argument is one store VALUE — text, with no elements to bind — so
+        // destructuring it would silently read empty leaves.
+        syn::Pat::Tuple(tp) => refuse(
+            "tuple-pattern closure parameter on a value (only a collection pipeline has tuple elements to destructure)",
+            tp.span(),
+        ),
+        syn::Pat::Ident(pi) if pi.by_ref.is_none() && pi.subpat.is_none() => {
             let pname = pi.ident.to_string();
             if rebinds(&body, &pname) {
                 refuse(
@@ -7378,20 +9471,28 @@ fn inline_closure(cl: &syn::ExprClosure, arg_ty: Ty, cx: &Cx) -> (String, syn::E
                 to: name.clone(),
             }
             .visit_expr_mut(&mut body);
-            cx.vars.borrow_mut().insert(name.clone(), arg_ty);
-            (name, body)
         }
-        _ => refuse(
-            "combinator closure with two parameters",
-            cl.inputs[1].span(),
+        other => refuse(
+            "closure parameter pattern (only a plain name is representable)",
+            other.span(),
         ),
     }
+    cx.vars.borrow_mut().insert(name.clone(), arg_ty);
+    (name, body)
 }
 
-/// The closure body's Ty, with the parameter bound (used by `infer_ty`).
+/// The closure body's Ty, with the parameter pattern's leaves bound to the
+/// incoming type (used by `infer_ty`). Type-level only: no rewriting, so a
+/// pattern the LOWERING may not represent (a tuple on an Option value) still
+/// types its body instead of refusing during inference.
 fn closure_ret_ty(cl: &syn::ExprClosure, arg_ty: Ty, cx: &Cx) -> Ty {
-    let (_, body) = inline_closure(cl, arg_ty, cx);
-    infer_ty(&body, cx)
+    if let Some(pat) = closure_param(cl) {
+        for (ident, pos) in closure_param_leaves(pat) {
+            let ty = closure_leaf_ty(&arg_ty, pos);
+            cx.vars.borrow_mut().insert(ident.to_string(), ty);
+        }
+    }
+    infer_ty(&closure_body(cl), cx)
 }
 
 fn cond_value(hint: &str, cond: String, then_v: Value, else_v: Value, cx: &Cx) -> Value {
@@ -7404,6 +9505,29 @@ fn cond_value(hint: &str, cond: String, then_v: Value, else_v: Value, cx: &Cx) -
         "type": "If",
     }));
     get_var(&r)
+}
+
+/// A VALUE-POSITION boolean lowered to the test grammar. It runs the SAME
+/// once-only hoist pre-pass an `if` condition runs: a value-position bool is
+/// evaluated exactly once when the enclosing statement runs, so its method
+/// leaves may snapshot into temps first (under `&&`/`||` only when they are
+/// total pure — the pre-pass enforces that). Without this pre-pass a bool
+/// returned as a fn tail refused on every method leaf, e.g.
+/// `fn is_ident(s: &str) -> bool { !s.is_empty() && s.chars().all(..) }`
+/// (rust_backend.rs) hit "negated condition expression".
+fn bool_test_value(e: &syn::Expr, cx: &Cx) -> Value {
+    if sc_needs_lazy(e, cx) {
+        let t = fresh_tmp(cx, "lc");
+        cx.vars.borrow_mut().insert(t.clone(), Ty::Bool);
+        let mut stmts: Vec<Value> = Vec::new();
+        lazy_cond_into(e, &t, cx, &mut stmts);
+        cx.pending.borrow_mut().extend(stmts);
+        return test_call(&format!("${t} = \"true\""));
+    }
+    let mut hoists: Vec<Value> = Vec::new();
+    let hoisted = hoist_cond_calls(e, cx, &mut hoists);
+    cx.pending.borrow_mut().extend(hoists);
+    test_call(&test_string(&hoisted, cx))
 }
 
 fn if_value_node(
@@ -7420,30 +9544,7 @@ fn if_value_node(
         in_fn: bool,
         out: &mut Vec<Value>,
     ) {
-        let n = b.stmts.len();
-        for (i, s) in b.stmts.iter().enumerate() {
-            if i + 1 == n {
-                if let syn::Stmt::Expr(e, None) = s {
-                    match target {
-                        BranchTarget::Var(name) => {
-                            out.push(assign_stmt(name, value_expr(e, cx)))
-                        }
-                        BranchTarget::Ret => out.push(
-                            json!({"type": "Return", "value": value_expr(e, cx)}),
-                        ),
-                        BranchTarget::Unit => {
-                            if let Some(v) = lower_expr_stmt(e, cx, in_fn, out) {
-                                out.push(v);
-                            }
-                        }
-                    }
-                    continue;
-                }
-            }
-            if let Some(v) = lower_stmt(s, cx, in_fn, out) {
-                out.push(v);
-            }
-        }
+        push_branch_block(b, target, cx, in_fn, out)
     }
     // `if let` in a value/tail position: the pattern test replaces the
     // condition, and the scrutinee + binding hoist FIRST into `out` (so
@@ -7456,14 +9557,22 @@ fn if_value_node(
             *t
         };
         let tmp = format!("__sh2if{n}");
-        out.push(store_stmt(&tmp, value_expr(&l.expr, cx)));
+        hoist_let_subject(&tmp, &l.expr, &l.pat, cx, out);
         iflet_cond(&tmp, &l.pat, cx, out)
     } else {
         // the condition may need a hoist (`self.items.is_empty()`, a method
         // call) before the test grammar can read it — the same pre-pass the
-        // statement form runs. An if evaluates its condition ONCE.
-        let hoisted = hoist_cond_calls(&ie.cond, cx, out);
-        test_call(&test_string(&hoisted, cx))
+        // statement form runs. An if evaluates its condition ONCE. A chain
+        // whose operand Rust might SKIP takes the lazy nested-if form.
+        if sc_needs_lazy(&ie.cond, cx) {
+            let t = fresh_tmp(cx, "lc");
+            cx.vars.borrow_mut().insert(t.clone(), Ty::Bool);
+            lazy_cond_into(&ie.cond, &t, cx, out);
+            test_call(&format!("${t} = \"true\""))
+        } else {
+            let hoisted = hoist_cond_calls(&ie.cond, cx, out);
+            test_call(&test_string(&hoisted, cx))
+        }
     };
     let mut then = Vec::new();
     push_branch(&ie.then_branch, target, cx, in_fn, &mut then);
@@ -7585,6 +9694,328 @@ fn collect_fn_items_expr<'a>(
     }
 }
 
+/// A function's OWN locals are lifted by the ESTree backend into one
+/// module-level binding per NAME, shared by every function. Two functions
+/// that both declare `out` therefore share one `let out` and a callee's
+/// `out = String::new()` wipes the caller's accumulator (rec3: `ident` reset
+/// `render`'s `out`). Give every function's own bindings (params and `let`s,
+/// closures included) a function-private name, and rewrite the body — paths,
+/// binding patterns and macro captures (`format!("{x}")`) — to match. Names
+/// that belong to no function (module-level `let`s, other functions) are
+/// untouched: this is a pure renaming, no new lowering.
+mod fn_local_scope {
+    use std::collections::HashMap;
+    use syn::visit_mut::VisitMut;
+    use syn as sig_;
+
+    pub struct Renamer {
+        map: HashMap<String, syn::Ident>,
+    }
+
+    fn rename_tokens(
+        ts: proc_macro2::TokenStream,
+        map: &HashMap<String, syn::Ident>,
+    ) -> proc_macro2::TokenStream {
+        ts.into_iter()
+            .map(|t| match t {
+                proc_macro2::TokenTree::Ident(i) => match map.get(&i.to_string()) {
+                    Some(n) => proc_macro2::TokenTree::Ident(n.clone()),
+                    None => proc_macro2::TokenTree::Ident(i),
+                },
+                proc_macro2::TokenTree::Group(g) => {
+                    let mut n = proc_macro2::Group::new(g.delimiter(), rename_tokens(g.stream(), map));
+                    n.set_span(g.span());
+                    proc_macro2::TokenTree::Group(n)
+                }
+                // a format string's IMPLICIT captures (`"{x}"`, `"{x:?}"`)
+                // name the variable in TEXT, not as an ident token
+                proc_macro2::TokenTree::Literal(l) => {
+                    let raw = l.to_string();
+                    let mut lit = match syn::parse_str::<syn::LitStr>(&raw) {
+                        Ok(ls) => ls,
+                        Err(_) => return proc_macro2::TokenTree::Literal(l),
+                    };
+                    let mut v = lit.value();
+                    let mut changed = false;
+                    for (k, n) in map.iter() {
+                        for pat in [format!("{{{k}}}"), format!("{{{k}:")] {
+                            if v.contains(&pat) {
+                                v = v.replace(&pat, &pat.replace(k, &n.to_string()));
+                                changed = true;
+                            }
+                        }
+                    }
+                    if !changed {
+                        return proc_macro2::TokenTree::Literal(l);
+                    }
+                    lit = syn::LitStr::new(&v, lit.span());
+                    proc_macro2::TokenTree::Literal(proc_macro2::Literal::string(&lit.value()))
+                }
+                other => other,
+            })
+            .collect()
+    }
+
+    impl VisitMut for Renamer {
+        fn visit_expr_path_mut(&mut self, p: &mut syn::ExprPath) {
+            if p.qself.is_none() && p.path.segments.len() == 1 {
+                let key = p.path.segments[0].ident.to_string();
+                if let Some(n) = self.map.get(&key) {
+                    p.path.segments[0].ident = n.clone();
+                }
+            }
+            syn::visit_mut::visit_expr_path_mut(self, p);
+        }
+        fn visit_pat_ident_mut(&mut self, p: &mut syn::PatIdent) {
+            let key = p.ident.to_string();
+            if let Some(n) = self.map.get(&key) {
+                p.ident = n.clone();
+            }
+            syn::visit_mut::visit_pat_ident_mut(self, p);
+        }
+        // `x.field` / `x.method()` names are NOT variable references.
+        fn visit_member_mut(&mut self, _m: &mut syn::Member) {}
+        fn visit_macro_mut(&mut self, m: &mut syn::Macro) {
+            m.tokens = rename_tokens(m.tokens.clone(), &self.map);
+        }
+    }
+
+    fn pat_names(pat: &syn::Pat, out: &mut Vec<String>) {
+        match pat {
+            syn::Pat::Ident(p) => out.push(p.ident.to_string()),
+            syn::Pat::Type(t) => pat_names(&t.pat, out),
+            syn::Pat::Tuple(t) => t.elems.iter().for_each(|e| pat_names(e, out)),
+            syn::Pat::TupleStruct(t) => t.elems.iter().for_each(|e| pat_names(e, out)),
+            syn::Pat::Struct(s) => s.fields.iter().for_each(|f| pat_names(&f.pat, out)),
+            syn::Pat::Slice(s) => s.elems.iter().for_each(|e| pat_names(e, out)),
+            syn::Pat::Or(o) => o.cases.iter().for_each(|c| pat_names(c, out)),
+            syn::Pat::Paren(p) => pat_names(&p.pat, out),
+            syn::Pat::Reference(r) => pat_names(&r.pat, out),
+            _ => {}
+        }
+    }
+
+    /// Declared names of a block: every `let` pattern, plus every closure
+    /// parameter, recursively (a nested block's binding is still lifted by
+    /// the backend, so it needs the same private name).
+    fn stmts_names(stmts: &[syn::Stmt], out: &mut Vec<String>) {
+        for st in stmts {
+            match st {
+                syn::Stmt::Local(l) => {
+                    pat_names(&l.pat, out);
+                    if let Some(init) = &l.init {
+                        expr_names(&init.expr, out);
+                    }
+                }
+                syn::Stmt::Expr(e, _) => expr_names(e, out),
+                syn::Stmt::Item(syn::Item::Fn(f)) => {
+                    for input in f.sig.inputs.iter() {
+                        if let syn::FnArg::Typed(pt) = input {
+                            pat_names(&pt.pat, out);
+                        }
+                    }
+                    stmts_names(&f.block.stmts, out);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn expr_names(e: &syn::Expr, out: &mut Vec<String>) {
+        match e {
+            syn::Expr::Closure(c) => {
+                for p in c.inputs.iter() {
+                    pat_names(p, out);
+                }
+                expr_names(&c.body, out);
+            }
+            syn::Expr::Block(b) => stmts_names(&b.block.stmts, out),
+            syn::Expr::If(i) => {
+                expr_names(&i.cond, out);
+                stmts_names(&i.then_branch.stmts, out);
+                if let Some((_, els)) = &i.else_branch {
+                    expr_names(els, out);
+                }
+            }
+            syn::Expr::Match(m) => {
+                expr_names(&m.expr, out);
+                for arm in m.arms.iter() {
+                    pat_names(&arm.pat, out);
+                    expr_names(&arm.body, out);
+                }
+            }
+            syn::Expr::ForLoop(f) => {
+                pat_names(&f.pat, out);
+                stmts_names(&f.body.stmts, out);
+            }
+            syn::Expr::While(w) => stmts_names(&w.body.stmts, out),
+            syn::Expr::Loop(l) => stmts_names(&l.body.stmts, out),
+            syn::Expr::Let(l) => pat_names(&l.pat, out),
+            syn::Expr::Call(c) => {
+                expr_names(&c.func, out);
+                for a in c.args.iter() {
+                    expr_names(a, out);
+                }
+            }
+            syn::Expr::MethodCall(m) => {
+                expr_names(&m.receiver, out);
+                for a in m.args.iter() {
+                    expr_names(a, out);
+                }
+            }
+            syn::Expr::Binary(b) => {
+                expr_names(&b.left, out);
+                expr_names(&b.right, out);
+            }
+            syn::Expr::Unary(u) => expr_names(&u.expr, out),
+            syn::Expr::Paren(p) => expr_names(&p.expr, out),
+            syn::Expr::Reference(r) => expr_names(&r.expr, out),
+            syn::Expr::Cast(c) => expr_names(&c.expr, out),
+            syn::Expr::Assign(a) => {
+                expr_names(&a.left, out);
+                expr_names(&a.right, out);
+            }
+            syn::Expr::Index(i) => {
+                expr_names(&i.expr, out);
+                expr_names(&i.index, out);
+            }
+            syn::Expr::Field(f) => expr_names(&f.base, out),
+            syn::Expr::Struct(s) => {
+                for f in s.fields.iter() {
+                    expr_names(&f.expr, out);
+                }
+            }
+            syn::Expr::Tuple(t) => t.elems.iter().for_each(|x| expr_names(x, out)),
+            syn::Expr::Array(a) => a.elems.iter().for_each(|x| expr_names(x, out)),
+            syn::Expr::Try(t) => expr_names(&t.expr, out),
+            syn::Expr::Await(a) => expr_names(&a.base, out),
+            syn::Expr::Range(r) => {
+                if let Some(x) = &r.start {
+                    expr_names(x, out);
+                }
+                if let Some(x) = &r.end {
+                    expr_names(x, out);
+                }
+            }
+            syn::Expr::Repeat(r) => {
+                expr_names(&r.expr, out);
+                expr_names(&r.len, out);
+            }
+            syn::Expr::Return(r) => {
+                if let Some(x) = &r.expr {
+                    expr_names(x, out);
+                }
+            }
+            syn::Expr::Break(b) => {
+                if let Some(x) = &b.expr {
+                    expr_names(x, out);
+                }
+            }
+            syn::Expr::Yield(y) => {
+                if let Some(x) = &y.expr {
+                    expr_names(x, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Names declared by a function's own body.
+    fn fn_names(sig: &sig_::Signature, block: &sig_::Block) -> Vec<String> {
+        let mut names = Vec::new();
+        for input in sig.inputs.iter() {
+            if let sig_::FnArg::Typed(pt) = input {
+                pat_names(&pt.pat, &mut names);
+            }
+        }
+        stmts_names(&block.stmts, &mut names);
+        names
+    }
+
+    /// Names bound in MORE THAN ONE function of the program: exactly the set
+    /// the backend's single module-level `let` per name would make shared.
+    pub fn scan(file: &sig_::File) {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        fn walk(items: &[sig_::Item], counts: &mut HashMap<String, usize>) {
+            for it in items {
+                match it {
+                    sig_::Item::Fn(f) => {
+                        let mut seen = fn_names(&f.sig, &f.block);
+                        seen.sort();
+                        seen.dedup();
+                        for n in seen {
+                            *counts.entry(n).or_insert(0) += 1;
+                        }
+                    }
+                    sig_::Item::Mod(m) => {
+                        if let Some((_, items)) = &m.content {
+                            walk(items, counts);
+                        }
+                    }
+                    sig_::Item::Impl(i) => {
+                        for sub in i.items.iter() {
+                            if let sig_::ImplItem::Fn(f) = sub {
+                                let mut seen = fn_names(&f.sig, &f.block);
+                                seen.sort();
+                                seen.dedup();
+                                for n in seen {
+                                    *counts.entry(n).or_insert(0) += 1;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        walk(&file.items, &mut counts);
+        let shared: std::collections::HashSet<String> =
+            counts.into_iter().filter(|(_, c)| *c > 1).map(|(n, _)| n).collect();
+        let _ = COLLISIONS.set(shared);
+    }
+
+    static COLLISIONS: std::sync::OnceLock<std::collections::HashSet<String>> =
+        std::sync::OnceLock::new();
+
+    fn collides(n: &str) -> bool {
+        match COLLISIONS.get() {
+            Some(set) => set.contains(n),
+            None => false,
+        }
+    }
+
+    /// Rename this function's own BODY bindings to `__sh2f_<fn>_<name>` — only
+    /// the ones two functions actually share. PARAMETERS are never renamed: a
+    /// parameter's store name is part of the call contract (`&mut` copy-in /
+    /// copy-out and the `__sh2p` slots address the callee by its DECLARED
+    /// parameter name), so renaming one silently breaks write-through.
+    pub fn mangle(fn_name: &str, block: &syn::Block) -> syn::Block {
+        let mut names: Vec<String> = Vec::new();
+        stmts_names(&block.stmts, &mut names);
+        names.sort();
+        names.dedup();
+        let mut map: HashMap<String, syn::Ident> = HashMap::new();
+        for n in names {
+            if n == "self" || n == "Self" || n == "_" {
+                continue;
+            }
+            if !collides(&n) {
+                continue;
+            }
+            let new = format!("__sh2f_{fn_name}_{n}");
+            if let Ok(id) = syn::parse_str::<syn::Ident>(&new) {
+                map.insert(n, id);
+            }
+        }
+        let mut mblock = block.clone();
+        if !map.is_empty() {
+            let mut r = Renamer { map };
+            r.visit_block_mut(&mut mblock);
+        }
+        mblock
+    }
+}
+
 fn function_def(
     name: String,
     attrs: &[syn::Attribute],
@@ -7596,6 +10027,11 @@ fn function_def(
     if let Some(a) = first_semantic_attr(attrs) {
         refuse("semantic attribute on a function", a.span());
     }
+    // Private names for this function's own bindings (see fn_local_scope):
+    // the backend lifts locals to module-level `let`s, so a callee's `out`
+    // would otherwise overwrite its caller's.
+    let mblock = fn_local_scope::mangle(name.as_str(), block);
+    let block = &mblock;
     // the enclosing impl type for `Self::m` resolution (None in a free fn)
     *cx.self_ty.borrow_mut() = self_ty.map(|s| s.to_string());
     // hoisted nested `fn`s visible in THIS body (its own plus the siblings
@@ -7623,9 +10059,19 @@ fn function_def(
         refuse("variadic function", sig.variadic.span());
     }
     let returns_value = !matches!(sig.output, syn::ReturnType::Default);
+    // eprintln!("RETURNS_VALUE returns_value={}", returns_value);
+    if returns_value {
+        eprintln!("RETURNS_VALUE returns_value=true sig.output.type={:x}", (&sig.output as *const syn::ReturnType).addr());
+    }
     // fresh variable-type scope per function (params re-seed it)
     cx.vars.borrow_mut().clear();
     cx.guards.borrow_mut().clear();
+    // loop-bound composite elements are PER FUNCTION: `st` in one function's
+    // loop must not resolve to another function's element expression.
+    cx.elems.borrow_mut().clear();
+    cx.loop_elems.borrow_mut().clear();
+    cx.loop_elem_exprs.borrow_mut().clear();
+    cx.map_params.borrow_mut().clear();
     let mut body: Vec<Value> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     for (i, input) in sig.inputs.iter().enumerate() {
@@ -7676,7 +10122,24 @@ fn function_def(
         }
         // positional binding: param i <- getVar("i+1"), read as a VALUE for
         // a record parameter (`record_param_bind`) and as text otherwise.
-        body.push(if is_record_ty(&pty) {
+        // MAP/SET parameters bind through a call-unique HANDLE: an assoc
+        // store is keyed BY NAME, so the caller passes the name of its store
+        // and every assoc op in the callee resolves through this slot. An
+        // ARRAY parameter keeps the plain name with the caller's value (the
+        // runtime's `$@` rules flatten a scalar array into the positionals,
+        // so there is no name slot to give it).
+        let slot = format!("__sh2p{}_{}", i + 1, pname);
+        body.push(if matches!(pty, Ty::Map(..) | Ty::Set(..)) {
+            cx.map_params.borrow_mut().insert(pname.clone(), slot.clone());
+            assign_stmt(&slot, get_var(&(i + 1).to_string()))
+        } else if matches!(pty, Ty::Arr(..) | Ty::List) {
+            // A COLLECTION parameter arrives as the caller's store NAME: copy
+            // that store's elements under the parameter's own name (setArray
+            // also registers them, which is what arrayLen/arrayItems read).
+            // Exact for a scalar array too, which the positional channel
+            // would otherwise word-split.
+            array_param_bind(&pname, i + 1)
+        } else if is_record_ty(&pty) {
             record_param_bind(&pname, i + 1)
         } else {
             assign_stmt(&pname, get_var(&(i + 1).to_string()))
@@ -7687,59 +10150,72 @@ fn function_def(
     // the signature declares a return type (Rust tail-expression return).
     let n = block.stmts.len();
     for (i, stmt) in block.stmts.iter().enumerate() {
-        if i + 1 == n {
-            if let syn::Stmt::Expr(e, None) = stmt {
-                if unit_tail(e) {
-                    if returns_value {
-                        // an `if`/`match` tail IS the function's value on
-                        // every path: per-branch Returns. loop tails still
-                        // refuse.
-                        match e {
-                            syn::Expr::If(ie) => {
-                                let mut hoist = Vec::new();
-                                let node =
-                                    if_value_node(ie, BranchTarget::Ret, cx, true, &mut hoist);
-                                body.extend(hoist);
-                                body.push(node);
-                            }
-                            syn::Expr::Match(m) => {
-                                let node =
-                                    match_value_node(m, BranchTarget::Ret, cx, true, &mut body);
-                                body.push(node);
-                            }
-                            _ => refuse(
-                                "tail control-flow expression in a value-returning fn \
-                                 (loop values not supported)",
-                                e.span(),
-                            ),
+                if i + 1 == n {
+            if let syn::Stmt::Expr(e, _semi) = stmt {
+                if returns_value {
+                    eprintln!("RETURNS_VALUE returns_value={}", returns_value);
+                    // an `if`/`match` tail IS the function's value on
+                    // every path: per-branch Returns. other value tails
+                    // lower through value_expr and become the program's
+                    // exit value.
+                    match e {
+                        syn::Expr::Lit(l) => {
+                            eprintln!("TAIL is Lit");
+                            let tv = value_expr(e, cx);
+                            let mut tp: Vec<Value> = cx.pending.borrow_mut().drain(..).collect();
+                            body.append(&mut tp);
+                            body.push(json!({"type": "Return", "value": tv}));
+                            continue;
                         }
-                        continue;
+                                                 syn::Expr::If(ie) => {
+                             let mut hoist: Vec<Value> = Vec::new();
+                            let mut hoist = Vec::new();
+                            let node =
+                                if_value_node(ie, BranchTarget::Ret, cx, true, &mut hoist);
+                            body.extend(hoist);
+                            body.push(node);
+                        }
+                        syn::Expr::Match(m) => {
+                            let node =
+                                match_value_node(m, BranchTarget::Ret, cx, true, &mut body);
+                            body.push(node);
+                        }
+                        _ => {
+                            eprintln!("TAIL kind={} ptr={:p}", expr_kind_of(e), e as *const syn::Expr);
+                            let tv = value_expr(e, cx);
+                            let mut tp: Vec<Value> = cx.pending.borrow_mut().drain(..).collect();
+                            body.append(&mut tp);
+                            body.push(json!({"type": "Return", "value": tv}));
+                        }
                     }
-                    lower_fn_stmt(stmt, cx, &mut body);
+                    continue;
+                } else {
+                    // value-returning fn: the tail expression yields the
+                    // program's exit value. unit-tail control-flow tails are
+                    // lowered per-branch; any other value (an expression
+                    // stub like `fn main() -> i64 { 42 }`) lowers as the
+                    // program exit value.
+                    if unit_tail(e) {
+                        // a loop-bound tail stays in statement position: its
+                        // value is discarded, the loop reduces to `()`
+                        if arith_contains_field(e) {
+                            let mut ctr = cx.tmp.borrow_mut();
+                            let ast = hoisted_arith(e, cx, &mut body, &mut ctr);
+                            drop(ctr);
+                            body.push(json!({"type": "Return", "value": arith_value(ast)}));
+                            continue;
+                        }
+                        // the tail expression's hoisted statements run BEFORE
+                        // the return that reads their temp
+                        let tv = value_expr(e, cx);
+                        let mut tp: Vec<Value> = cx.pending.borrow_mut().drain(..).collect();
+                        body.append(&mut tp);
+                        body.push(json!({"type": "Return", "value": tv}));
+                    } else {
+                        lower_fn_stmt(stmt, cx, &mut body);
+                    }
                     continue;
                 }
-                if returns_value {
-                    // arithmetic over field reads hoists its pure reads
-                    // into temporaries first (the arith AST has no
-                    // field operand form)
-                    if arith_contains_field(e) {
-                        let mut ctr = cx.tmp.borrow_mut();
-                        let ast = hoisted_arith(e, cx, &mut body, &mut ctr);
-                        drop(ctr);
-                        body.push(json!({"type": "Return", "value": arith_value(ast)}));
-                        continue;
-                    }
-                    // the tail expression's hoisted statements (an
-                    // atomic RMW's read-then-write, a guard read) run
-                    // BEFORE the return that reads their temp
-                    let tv = value_expr(e, cx);
-                    let mut tp: Vec<Value> = cx.pending.borrow_mut().drain(..).collect();
-                    body.append(&mut tp);
-                    body.push(json!({"type": "Return", "value": tv}));
-                } else {
-                    lower_fn_stmt(stmt, cx, &mut body);
-                }
-                continue;
             }
         }
         lower_fn_stmt(stmt, cx, &mut body);
@@ -8028,7 +10504,58 @@ fn single_path(p: &syn::ExprPath) -> Option<&syn::Ident> {
 
 /// Value-position expression: int/string literals -> Str, vars -> getVar,
 /// arithmetic -> Arith (the c-sh-go value-node shapes).
+fn str_identity_receiver<'a>(e: &'a syn::Expr, cx: &Cx) -> Option<&'a syn::Expr> {
+    let m = match e {
+        syn::Expr::MethodCall(m) => m,
+        _ => return None,
+    };
+    if !m.args.is_empty() {
+        return None;
+    }
+    let name = m.method.to_string();
+    if !matches!(
+        name.as_str(),
+        "to_string" | "to_owned" | "clone" | "as_str" | "as_ref"
+    ) {
+        return None;
+    }
+    let mut recv: &syn::Expr = &m.receiver;
+    while let syn::Expr::Reference(r) = recv {
+        recv = &r.expr;
+    }
+    match infer_ty(recv, cx) {
+        Ty::Str => Some(recv),
+        _ => None,
+    }
+}
+
+
+
+fn expr_kind_of(e: &syn::Expr) -> &'static str {
+    match e {
+        syn::Expr::Lit(_) => "Lit",
+        syn::Expr::Path(_) => "Path",
+        syn::Expr::Binary(_) => "Binary",
+        syn::Expr::Unary(_) => "Unary",
+        syn::Expr::Paren(_) => "Paren",
+        syn::Expr::Cast(_) => "Cast",
+        syn::Expr::Field(_) => "Field",
+        syn::Expr::Break(_) => "Break",
+        syn::Expr::Loop(_) => "Loop",
+        syn::Expr::While(_) => "While",
+        syn::Expr::ForLoop(_) => "ForLoop",
+        syn::Expr::If(_) => "If",
+        syn::Expr::Match(_) => "Match",
+        syn::Expr::Block(_) => "Block",
+        syn::Expr::Closure(_) => "Closure",
+        _ => "Other",
+    }
+}
+
 fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
+    if let Some(recv) = str_identity_receiver(e, cx) {
+        return value_expr(recv, cx);
+    }
     match e {
         syn::Expr::Lit(l) => match &l.lit {
             syn::Lit::Int(li) => str_lit(&int_text(li)),
@@ -8042,6 +10569,16 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
             other => refuse("literal type (only integers, strings, chars, bools)", other.span()),
         },
         syn::Expr::Path(p) => {
+            // a LOOP-BOUND composite element (see for_stmt): inline its raw
+            // `arrayItems(src).at(i)` expression. The store read of a record
+            // stringifies to "undefined", so field reads must not go there.
+            if p.qself.is_none() {
+                if let Some(id) = single_path(p) {
+                    if let Some(v) = cx.elems.borrow().get(&id.to_string()) {
+                        return v.clone();
+                    }
+                }
+            }
             // `Color::Red` — a UNIT-variant value lowers to its qualified
             // tag string (matching is string equality). Tuple/struct
             // variants carry payloads and refuse until record storage.
@@ -8066,9 +10603,8 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                 && p.path.segments.len() >= 2
                 && p.path.segments.iter().all(|s| s.arguments.is_none())
             {
-                let last = p.path.segments.last().unwrap().ident.to_string();
-                if cx.fns.iter().any(|f| *f == last) {
-                    return str_lit(&last);
+                if let Some(id) = resolve_fn_path(p, cx, false) {
+                    return str_lit(&id);
                 }
             }
             // `i64::MAX` / `u128::MIN` … — primitive associated constants
@@ -8110,8 +10646,9 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                 // CompareE) — a `test` call, which the runtime evaluates
                 // to a native JS boolean (prints like Rust's bool {}).
                 // Operands are ints/int-vars (string comparison refuses
-                // in the test grammar — loud, not guessed).
-                test_call(&test_string(e, cx))
+                // in the test grammar — loud, not guessed); method leaves
+                // snapshot through the once-only hoist pre-pass.
+                bool_test_value(e, cx)
             } else if arith_contains_field(e) {
                 // a call operand must run ONCE, before the arithmetic; its
                 // temp goes to `pending`, which the enclosing statement
@@ -8130,7 +10667,9 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
             }
         }
         syn::Expr::Unary(u) => match u.op {
-            syn::UnOp::Not(_) => test_call(&test_string(e, cx)),
+            // `!COND` as a VALUE: the same hoist pre-pass, then the test
+            // grammar's exact operator inversion (test_string_neg).
+            syn::UnOp::Not(_) => bool_test_value(e, cx),
             // `*r` — a deref READ: the store holds values (no pointers),
             // so the deref is the value itself
             syn::UnOp::Deref(_) => value_expr(&u.expr, cx),
@@ -8235,7 +10774,20 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                         refuse("tuple-struct positional field", ix.span())
                     }
                 };
-                props.push(json!({"key": key, "value": value_expr(&f.expr, cx)}));
+                // an ARRAY-valued field (`items: v`) must keep the array: a
+                // plain `getVar(v)` joins it to one string, so the record
+                // would carry "x y" instead of its elements and a later
+                // `for it in &o.items` would iterate ZERO times. The file's
+                // own rule: use `arrayItems` when the value must stay an
+                // array (see `array_items_call`).
+                let fv = match (&f.expr, infer_ty(&f.expr, cx)) {
+                    (syn::Expr::Path(p), Ty::Arr(_, _) | Ty::List) => match single_path(p) {
+                        Some(nm) => array_items_call(&nm.to_string()),
+                        None => value_expr(&f.expr, cx),
+                    },
+                    _ => value_expr(&f.expr, cx),
+                };
+                props.push(json!({"key": key, "value": fv}));
             }
             json!({"type": "Object", "properties": props})
         }
@@ -8255,7 +10807,7 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                 };
                 return assoc_call(
                     "assocGet",
-                    vec![str_lit(&vname), value_expr(&ix.index, cx)],
+                    vec![assoc_name_value(cx, &vname), value_expr(&ix.index, cx)],
                 );
             }
             // `v[i]` on a proven native-array variable: an A1 Index expr,
@@ -8272,7 +10824,27 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                     let Some(name) = single_path(p) else {
                         refuse("indexed read on a non-variable array", p.span());
                     };
-                    json!({"type": "Index", "var": name.to_string(), "key": key})
+                    {
+                        let vname = name.to_string();
+                        // a COMPOSITE element must be read RAW (`arrayItems
+                        // (v).at(i)`): the scalar index read stringifies a
+                        // record, so every field read on it answers undefined.
+                        let composite = matches!(
+                            infer_ty(&ix.expr, cx),
+                            Ty::Arr(Some(ref t), _)
+                                if matches!(**t, Ty::Struct(_) | Ty::Tuple(_) | Ty::Enum(_))
+                        );
+                        if composite {
+                            json!({
+                                "type": "MethodCall",
+                                "object": array_items_call(&vname),
+                                "method": "at",
+                                "args": [key]
+                            })
+                        } else {
+                            json!({"type": "Index", "var": vname, "key": key})
+                        }
+                    }
                 }
                 // A FIELD array / other composite expression: a computed
                 // native member read on the raw value (FieldRead returns
@@ -8429,7 +11001,7 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                         return assoc_call(
                             "assocSet",
                             vec![
-                                str_lit(&vname),
+                                assoc_name_value(cx, &vname),
                                 value_expr(&m.args[0], cx),
                                 str_lit("1"),
                             ],
@@ -8442,7 +11014,7 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                         return assoc_call(
                             "assocSet",
                             vec![
-                                str_lit(&vname),
+                                assoc_name_value(cx, &vname),
                                 value_expr(&m.args[0], cx),
                                 value_expr(&m.args[1], cx),
                             ],
@@ -8454,7 +11026,7 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                         }
                         return assoc_call(
                             "assocGet",
-                            vec![str_lit(&vname), value_expr(&m.args[0], cx)],
+                            vec![assoc_name_value(cx, &vname), value_expr(&m.args[0], cx)],
                         );
                     }
                     "contains_key" if !is_set => {
@@ -8463,7 +11035,7 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                         }
                         return assoc_call(
                             "assocHas",
-                            vec![str_lit(&vname), value_expr(&m.args[0], cx)],
+                            vec![assoc_name_value(cx, &vname), value_expr(&m.args[0], cx)],
                         );
                     }
                     "contains" if is_set => {
@@ -8472,7 +11044,7 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                         }
                         return assoc_call(
                             "assocHas",
-                            vec![str_lit(&vname), value_expr(&m.args[0], cx)],
+                            vec![assoc_name_value(cx, &vname), value_expr(&m.args[0], cx)],
                         );
                     }
                     "remove" => {
@@ -8481,15 +11053,15 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                         }
                         return assoc_call(
                             "assocDel",
-                            vec![str_lit(&vname), value_expr(&m.args[0], cx)],
+                            vec![assoc_name_value(cx, &vname), value_expr(&m.args[0], cx)],
                         );
                     }
-                    "len" => return array_len_call(&vname),
+                    "len" => return assoc_len_call(cx, &vname),
                     "is_empty" => {
                         let g = fresh_tmp(cx, "n");
                         cx.pending
                             .borrow_mut()
-                            .push(assign_stmt(&g, array_len_call(&vname)));
+                            .push(assign_stmt(&g, assoc_len_call(cx, &vname)));
                         cx.vars.borrow_mut().insert(g.clone(), Ty::Int);
                         return cond_value(
                             "c",
@@ -8521,7 +11093,7 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                     refuse("split with an argument count other than one", m.span());
                 }
                 let sep = match &m.args[0] {
-                    syn::Expr::Lit(l) => match &l.lit {
+                    syn::Expr::Lit(ref l) => match &l.lit {
                         syn::Lit::Str(s) => s.value(),
                         syn::Lit::Char(c) => c.value().to_string(),
                         _ => refuse("split separator (literal string or char)", l.span()),
@@ -8732,10 +11304,7 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                 if matches!(recv_ty, Ty::Arr(..)) {
                     if let syn::Expr::Path(p) = &*m.receiver {
                         if let Some(n) = single_path(p) {
-                            return json!({
-                                "args": [str_lit(&n.to_string())],
-                                "func": "arrayLen", "purity": "PureCpu", "type": "Call"
-                            });
+                            return array_len_call(&n.to_string());
                         }
                     }
                     // A FIELD array / slice expression: `.length` on the
@@ -8787,8 +11356,8 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
             // carries the option type (`echo(1).unwrap_or("")`)
             let recv_ty = match (&recv_ty, &*m.receiver) {
                 (Ty::Unknown, syn::Expr::Call(c)) => match &*c.func {
-                    syn::Expr::Path(p2) => single_path(p2)
-                        .and_then(|id| cx.fn_rets.get(&id.to_string()).cloned())
+                    syn::Expr::Path(p2) => resolve_fn_path(p2, cx, false)
+                        .and_then(|id| cx.fn_rets.get(&id).cloned())
                         .unwrap_or(Ty::Unknown),
                     _ => Ty::Unknown,
                 },
@@ -9163,44 +11732,52 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
             // need a plain-variable target) and a whole-variable
             // REASSIGNMENT of a shadowed Vec refuses in plain_assign — a
             // stale set would answer wrong, so it is never produced.
-            if let Ty::Arr(Some(ref elem), _) = recv_ty {
-                if rust_name == "contains"
-                    && m.args.len() == 1
-                    && matches!(**elem, Ty::Str | Ty::Int)
-                {
-                    if let Some(n) = recv_var_name(&m.receiver) {
-                        let needle = match &m.args[0] {
-                            syn::Expr::Reference(r) => value_expr(&r.expr, cx),
-                            other => value_expr(other, cx),
-                        };
-                        // key PRESENT in the shadow set <=> the value is an
-                        // element. The lookup answers in the store's TEXT
-                        // vocabulary ("false" is a real string, not a falsy
-                        // JS boolean that prints as ""), so the result folds
-                        // into "true"/"false" through an exact test.
-                        let g = fresh_tmp(cx, "h");
-                        cx.pending.borrow_mut().push(assign_stmt(
-                            &g,
-                            assoc_call(
-                                "assocGet",
-                                vec![str_lit(&format!("{n}__set")), needle],
-                            ),
-                        ));
-                        cx.vars.borrow_mut().insert(g.clone(), Ty::Str);
-                        return cond_value(
-                            "k",
-                            format!("\"${g}\" != \"\""),
-                            str_lit("true"),
-                            str_lit("false"),
-                            cx,
-                        );
-                    }
-                }
+            // `v.contains(&x)` on a Vec of SCALARS — a key lookup in the
+            // parallel assoc set (see scalar_contains_value).
+            if let Some(v) = scalar_contains_value(m, cx) {
+                return v;
             }
             // `a.join(sep)` on a `Vec<String>` (v0.41): loop-composed with the
             // Interpolate concat — no join member exists and none is invented.
             // The separator goes BETWEEN elements and each contributes its
             // stored text, which is byte-identical to Rust's `join`.
+            // `CHAIN.collect::<Vec<_>>().join(SEP)` — a pipeline in VALUE
+            // position: materialize it into a temp with the SAME accumulator
+            // loop `let v = CHAIN.collect()` uses, then join the temp with
+            // the loop-composed join. Both halves are already exact, so the
+            // composition is (`ts.iter().map(|t| t.as_str()).collect::<
+            // Vec<_>>().join(", ")` in `format!`).
+            if rust_name.as_str() == "join" && m.args.len() == 1 {
+                if let Some((src, steps)) = parse_collect_chain(&m.receiver, cx) {
+                    let sep = &m.args[0];
+                    if !matches!(infer_ty(sep, cx), Ty::Str) {
+                        refuse("join separator (only a proven string)", sep.span());
+                    }
+                    let t = fresh_tmp(cx, "jt");
+                    let mut stmts: Vec<Value> = Vec::new();
+                    let Some(loop_node) = collect_chain_stmt(&t, src, steps, cx, &mut stmts, None)
+                    else {
+                        refuse("join on a collect pipeline", m.receiver.span());
+                    };
+                    // `join` needs String elements (Rust's borrow bound); the
+                    // pipeline's own element type is the type it collected.
+                    let joined_elems = matches!(
+                        cx.vars.borrow().get(&t),
+                        Some(Ty::Arr(Some(e), _)) if matches!(**e, Ty::Str)
+                    );
+                    if !joined_elems {
+                        refuse(
+                            "join on a pipeline whose element type is not a proven string",
+                            m.span(),
+                        );
+                    }
+                    stmts.push(loop_node);
+                    for s in stmts {
+                        cx.pending.borrow_mut().push(s);
+                    }
+                    return join_value(cx, &t, value_expr(sep, cx));
+                }
+            }
             if rust_name.as_str() == "join" {
                 if arr_of_str(&recv_ty) {
                     if m.args.len() != 1 {
@@ -9271,6 +11848,13 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                      (a zero operand answers the width, so the type must be a cast to uN/iN)",
                     m.span(),
                 );
+            }
+            // The SAME Vec `contains` lowering the main value path has: this
+            // dispatcher is reached from conditions and hoisted operands, so
+            // `if inner.contains(&k) { .. }` must answer exactly here too
+            // instead of refusing a method the frontend does support.
+            if let Some(v) = scalar_contains_value(m, cx) {
+                return v;
             }
             let js_name_raw = match (&recv_ty, rust_name.as_str()) {
                 (Ty::Str, "contains") => "includes",
@@ -9715,6 +12299,91 @@ fn parse_matches_args(
 /// Does this expression contain a CALL (something that can have effects)?
 /// Used to keep condition hoists exact under `&&`/`||`, where Rust skips the
 /// right operand entirely and a hoisted call would always run.
+/// Methods whose call is a TOTAL, PURE read: no effect on the store or the
+/// streams, and no panic path for ANY store value. Evaluating one eagerly is
+/// therefore indistinguishable from Rust's lazy evaluation under `&&`/`||`
+/// (and from evaluating it in the body of a skipped loop), which is what lets
+/// a short-circuit chain hoist them into temps.
+///
+/// Deliberately NOT here: `unwrap`/`expect` (panic on the absent marker),
+/// `get`/`first`/`last` (an Option read whose later unwrap panics), `pop`
+/// (mutates), any user function (unknown effects).
+fn pure_total_method(name: &str) -> bool {
+    matches!(
+        name,
+        "is_empty"
+            | "is_some"
+            | "is_none"
+            | "is_ok"
+            | "is_err"
+            | "is_power_of_two"
+            | "contains"
+            | "contains_key"
+            | "starts_with"
+            | "ends_with"
+            | "len"
+            | "chars"
+            | "lines"
+            | "next"
+            | "is_ascii"
+            | "is_ascii_digit"
+            | "is_ascii_alphabetic"
+            | "is_ascii_alphanumeric"
+            | "is_ascii_whitespace"
+            | "is_alphanumeric"
+    )
+}
+
+/// A condition sub-expression that is both TOTAL (cannot panic for any store
+/// value) and PURE (no effect). Hoisting such an expression ahead of a
+/// short-circuit chain, or out of a loop a skipped branch would never enter,
+/// cannot change what the program prints or stores — so it is exact.
+///
+/// Index reads are excluded on purpose: `v[i]` panics out of range, and a
+/// hoisted panic would fire where Rust's short-circuit never evaluated it.
+fn total_pure_cond(e: &syn::Expr, cx: &Cx) -> bool {
+    match e {
+        syn::Expr::Path(_) | syn::Expr::Lit(_) => true,
+        syn::Expr::Paren(p) => total_pure_cond(&p.expr, cx),
+        syn::Expr::Unary(u) if matches!(u.op, syn::UnOp::Not(_) | syn::UnOp::Deref(_)) => {
+            total_pure_cond(&u.expr, cx)
+        }
+        syn::Expr::Reference(r) if r.mutability.is_none() => total_pure_cond(&r.expr, cx),
+        syn::Expr::Field(f) => total_pure_cond(&f.base, cx),
+        syn::Expr::Cast(c) => total_pure_cond(&c.expr, cx),
+        syn::Expr::Binary(b)
+            if matches!(
+                b.op,
+                syn::BinOp::Eq(_)
+                    | syn::BinOp::Ne(_)
+                    | syn::BinOp::Lt(_)
+                    | syn::BinOp::Le(_)
+                    | syn::BinOp::Gt(_)
+                    | syn::BinOp::Ge(_)
+                    | syn::BinOp::And(_)
+                    | syn::BinOp::Or(_)
+            ) =>
+        {
+            total_pure_cond(&b.left, cx) && total_pure_cond(&b.right, cx)
+        }
+        syn::Expr::MethodCall(m) => {
+            pure_total_method(&m.method.to_string())
+                && total_pure_cond(&m.receiver, cx)
+                && m.args.iter().all(|a| total_pure_cond(a, cx))
+        }
+        _ => false,
+    }
+}
+
+/// The body of a closure as a single expression (a block body must be a
+/// value tail: a statement list is not one expression to hoist).
+fn quantifier_closure_body(cl: &syn::ExprClosure) -> Option<syn::Expr> {
+    match &*cl.body {
+        syn::Expr::Block(b) => block_value(&b.block).cloned(),
+        e => Some(e.clone()),
+    }
+}
+
 fn contains_call(e: &syn::Expr) -> bool {
     match e {
         syn::Expr::Call(_) => true,
@@ -10004,6 +12673,14 @@ fn operand(e: &syn::Expr, cx: &Cx, str_eq: bool) -> String {
         syn::Expr::Unary(u) if matches!(u.op, syn::UnOp::Deref(_)) => {
             operand(&u.expr, cx, str_eq)
         }
+        // A SHARED borrow as a comparison operand is the value itself: the
+        // store has no reference layer (the same erasure `*x` does), and
+        // while a `&T` borrow lives Rust forbids mutating through the
+        // original. `&mut` refuses — its whole point is a write channel the
+        // store does not have, and guessing that this operand never writes
+        // would be a guess about code we do not see (`v.iter().position(|a|
+        // a == &st.array)` in cuda_backend.rs is the shared-borrow shape).
+        syn::Expr::Reference(r) if r.mutability.is_none() => operand(&r.expr, cx, str_eq),
         syn::Expr::Path(p) => {
             // a named const resolves at compile time (const folding);
             // everything else is a runtime variable read.
