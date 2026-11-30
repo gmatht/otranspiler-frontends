@@ -1892,6 +1892,818 @@ are the untouched `shir_to_cu_compute` field-operand condition (line 356) and
 no `internal error`, no `panicked`, **LOWERED 19/254** (cuda still listed as
 refused: those two functions are unchanged work).
 
+## v0.45 — lazy short-circuit chains, a re-evaluated `while`, and the `&mut` collection readback
+
+The backend dogfood walk kept stopping on the same shape: a CONDITION whose
+operand Rust might SKIP. `if out.is_empty() || out.chars().next().unwrap()…`
+(cuda_backend.rs `ident`, and rust_backend.rs `is_ident` in the `!s.is_empty()
+&& s.chars().all(..)` form) either refused or, worse, hoisted the skipped
+operand out of the chain. Six lowerings and three exactness bugs landed here;
+every one is pinned by executed stdout against native `rustc`.
+
+Lowered (all exact):
+
+- **LAZY short-circuit chains.** A `&&`/`||` operand that is not a TOTAL PURE
+  read is lowered to NESTED `if`s (`A && B` -> `if (A) { <B> } else { t =
+  false }`) instead of being hoisted ahead of the chain, so an operand Rust
+  skips is never evaluated here either. This is what makes the cuda/rust
+  `ident` shapes exact: on the empty string Rust short-circuits and never
+  reaches `chars().next().unwrap()`, which PANICS — an eager hoist crashed (or
+  took the wrong branch) where rustc printed `v_`. Same pre-pass for a
+  value-position bool (a fn tail, a `let` initializer).
+- **Total pure operands still hoist under `&&`/`||`.** `pure_total_method`
+  (is_empty/is_some/is_none/is_ok/is_err/contains/starts_with/len/chars/lines/
+  next/ascii predicates/is_power_of_two) + `total_pure_cond` (no effect, no
+  panic path) are what the hoist admits; a quantifier under a chain is allowed
+  only when its closure is total pure (`.all(|c| c.is_ascii_digit())`).
+  Anything else REFUSES loudly — three new guards (`method call`, `call
+  condition`, `index read`, `matches! subject`, `any/all` under a chain).
+- **A shared borrow as a comparison operand is the value** (`a == &st.array`):
+  the store has no reference layer, exactly like `*x`. `&mut` still refuses.
+- **`position(|e| …)` hoists its predicate's leaves INTO the loop body** —
+  `a == &st.array` reads a struct FIELD, which the test grammar cannot spell
+  without a temp; inside the loop the hoist runs as often as Rust evaluates
+  the predicate.
+- **A `while` condition's hoists run at the TOP OF THE BODY.** They were
+  emitted before the loop, so `while v.is_empty() { v.push(1); }` tested one
+  length read forever — an INFINITE LOOP where rustc runs the body once
+  (measured: JS timed out, rustc printed `done 1`). The loop now re-checks the
+  hoisted form each pass (`while 1 -eq 1 { <hoists>; if cond {} else { break } }`).
+- **`v.extend(src)`** appends every element of a COPY of src
+  (`setArrayAppend(v, arrayItems(src))`), and the static
+  LENGTH of a grown Vec becomes unknown so a later loop re-reads `arrayLen`.
+- **`&mut` readback for a `BTreeSet`** bound under a different name: clear the
+  target from an `assocKeys` SNAPSHOT, then rebuild it (scalars and
+  `Vec<scalar>` already had this from v0.41). Without it the callee's inserts
+  vanished.
+
+Exactness bugs this surfaced (all pre-existing, all now fixed):
+
+1. **A push after a literal-built Vec iterated a STALE length.**
+   `let mut v = vec![1, 2]; v.push(3); for x in &v { s += x; }` printed
+   `3 3` (rustc: `3 6`) — the literal's folded length 2 was the loop bound.
+   `push` (and now `extend`) drop the static length, so the loop reads
+   `arrayLen`.
+2. **A spliced sibling module silently replaced the entry file's `fn`
+   signature.** `cuda_backend.rs` has `fn arith(..)` with 7 parameters and
+   `vulkan_backend.rs` has a 2-parameter `arith`; the flat `fn_params` map is
+   filled from the entry's expansion FIRST and the spliced modules after, so
+   last-wins made cuda's own calls read vulkan's parameter NAMES — and the
+   `&mut` contract matches arguments to parameter names. Registration is now
+   FIRST-wins (`seen_fns`), which is Rust's own scoping rule.
+3. **`t136_mut_set_arg_refuse` is retired** (converted, not deleted): the
+   `&mut BTreeSet` readback makes its program lower exactly, so it became the
+   positive pin `t150_mut_set_readback` (BTreeSet order, repeat inserts, a
+   parameter-passed key, `contains`, `is_empty`).
+
+Pins: `t146_shortcircuit_lazy`, `t147_while_cond_rerun`,
+`t148_mut_collection_readback`, `t149_vec_extend`, `t150_mut_set_readback`.
+
+Measured: gate **103/135 -> 108/139 match, 0 FAIL, 31 SKIP** (one refusal pin
+retired by conversion; every remaining SKIP is a refusal pin stage 1 proves);
+refusal pins OK, ingress OK, 14 warnings, no new ones. Backend frontier:
+`cuda_backend.rs` blocked units stay **2** but moved through six classes —
+both now stop at the SAME remaining wall, `used.iter().collect()` over a
+BTreeSet ("iterator source length unproven", the param-len core request), so
+the file is one class away from LOWERED; `rust_backend.rs`'s first blocker
+moved 519 -> 528 (`is_ok` on receiver). `c_backend.rs` is 576 blocked units
+(first: `match`, line 906); `sh`/`zsh`/`zig` are 67/77/62.
+
+Whole-tree dogfood (266 files, measured over the same content-hashed
+snapshot with both binaries): **LOWERED 20/266** for the new build and 20/266
+for the pre-session HEAD build — the LOWERED *set* is identical, as the v0.20
+note predicts (no single fix moves the whole-file count; the HISTOGRAM is the
+metric). `EXIT=0`, no `internal error`, no `panicked`, no timeouts. The
+first-blocker classes that moved toward the frontier: `negated condition
+expression` 8 -> 2, `condition expression` 5 -> 4, `condition operand` 3 -> 2,
+`array index` 1 -> 0, `write through a collection reference` 2 -> 1,
+`call condition inside a short-circuit chain` 2 -> 1, `call to unknown
+function` 69 -> 67. Files whose first blocker advanced now stop at a LATER
+wall (`is_empty on unproven receiver` 3 -> 4, `method X on receiver`
+19 -> 23, `reborrow ... different name` 17 -> 26 — the last two are the
+`&mut`/receiver contracts being *reached* now that the condition layer no
+longer refuses first).
+
+## v0.46 — cuda_backend.rs reaches 0 blocked units, and the `contains` shadow set is seeded
+
+`src/cuda_backend.rs` was the smallest frontier (2 blocked units) and both were
+one WALL: `used.iter().collect()` over a `BTreeSet`, and the `Vec<&String>`
+that the `.iter().map(..).collect::<Vec<_>>().join(", ")` chain then joined.
+The file now lowers with **0 blocked units** — the second backend file in the
+tree to do so (`vulkan_backend.rs` was the first).
+
+What had to become true (every piece exercised by `t152`):
+
+- **A SET source has no array to index.** `collect_chain_stmt` snapshots the
+  KEYS (`assocKeys(src)`, SORTED first for a `BTree` — Rust enumerates a
+  `BTreeSet` in key order while the store keeps insertion order) into a temp
+  array and bounds the loop by the snapshot's RUNTIME length (`arrayLen`)
+  instead of a folded constant.
+- **The `param-len arrays` core request is answered, not refused.** An ARRAY
+  source whose length cannot be folded (a parameter, or one that GREW through
+  `push`/`extend`) snapshots its ELEMENTS (`arrayItems`, an element copy) and
+  bounds the loop the same way. `rev`/`skip`/`take` on a runtime bound still
+  refuse (no exact arithmetic without a length).
+- **`Vec<String>.sort()`** rebuilds the array from a sorted COPY
+  (`arrayItems(v).sort()`): JS's default comparator is lexicographic over
+  UTF-16, the same order Rust's `Ord` for String gives within the documented
+  domain. A Vec of NUMBERS refuses — JS would sort those lexicographically.
+- **`CHAIN.collect::<Vec<_>>().join("..")`** in VALUE position: the pipeline
+  materializes into a temp with the same accumulator loop a `let` uses, and
+  the temp is joined with the loop-composed join.
+- **A bare BLOCK statement** (`{ let mut lanes = ..; .. }`) lowers in place:
+  no store binding depends on Rust's scope, and its tail is discarded under
+  the unit-branch rule (a pure read is dropped, anything impure refuses).
+- **A DECLARED result type beats inference** for a collect: `let ls:
+  Vec<&String> = lanes.iter().collect()` types the result `String` even when
+  the source (`BTreeSet::new()`) has no element type written down.
+- **`format!(..)` is a String**, and a range-loop counter is an **integer**
+  (its bound is an integer literal): both were typed Unknown, which is what
+  hid the element type behind `|t| format!("%{t}")` and `vec![k]`.
+
+And the exactness bug this round had to fix (`t151`), which was PRE-EXISTING and
+silent: a Vec of scalars answers `contains` from a parallel assoc set
+(`<v>__set`) that only `push`/`extend` maintained. `vec![1, 2, 3].contains(&2)`
+printed **false** where rustc prints `true`, and a loop-local `let v = vec![..]`
+could answer from the PREVIOUS iteration's keys. Now:
+
+- a `let` SEEDS the set from the array it just stored and CLEARS first
+  (`shadow_seed_stmts`), so a re-executed binding starts empty;
+- `Vec::new()` clears it too;
+- a LITERAL receiver (`vec![1, 2, 3].contains(&x)`) answers through its own
+  elements (the OR-equality chain), so it needs no temp at all;
+- the same lowering is reachable from the condition/hoisted-operand
+  dispatcher, not just from the main value path (`scalar_contains_value`).
+
+Pins: `t151_contains_shadow`, `t152_cuda_set_collect_sort`.
+
+Measured: gate **108/139 -> 110/141 match, 0 FAIL, 31 SKIP** (both new pins
+compared against native `rustc` stdout), refusal pins OK, ingress OK, 14
+warnings, no new ones; backend first blockers/counts re-measured over all 13
+`src/*_backend*.rs`: cuda **2 -> 0 units (LOWERED)**, the other eleven
+unchanged (`rust_backend.rs` still stops at `is_ok` on line 528 — a distinct
+wall, `str::parse::<iN>()`, which has no JS equivalent and is NOT the class
+built here).
+
+### Whole-tree dogfood: baseline vs this build on ONE identical snapshot
+
+`sh2perl/src` is edited by other workers while these numbers are taken, so a
+whole-file count belongs to a REVISION. To settle whether this work regressed
+anything, both builds were run over the SAME freshly copied snapshot (same
+bytes, same mtimes, same file set), the baseline being a clean build of HEAD
+`c20acf5` from a `git archive` worktree in `/tmp/base-wt`:
+
+```
+                               LOWERED / 266
+  baseline (HEAD c20acf5)             0
+  this build (v0.45 + v0.46)          1   (cuda_backend.rs)
+
+  files baseline lowered, this refuses:  NONE
+  files this build newly lowers:         cuda_backend.rs
+  both lower: 0     both refuse: 265
+```
+
+So: **no regression, one gain**, measured per file on one snapshot.
+
+Why the earlier revision reported 20/266 and the current one reports 1 — the
+obvious suspects, each tested:
+
+- **Not this change.** The baseline built from HEAD scores **0** on the same
+  snapshot. Whatever moved the count is upstream of every lowering this work
+  added.
+- **Not a stale clean-lowering cache**, the explanation the previous revision
+  guessed at and did not prove. The frontend keeps an mtime-keyed cache, so
+  the test is a touched file: `touch src/ast.rs` and re-run keeps its verdict
+  (LOWERED both before and after), i.e. no cached "clean" entry is masking a
+  refusal.
+- **The tree itself.** Two files changed under the measurement window
+  (`src/ir.rs`, `src/parser/words.rs`, both edited by other workers), and the
+  snapshot's verdicts differ from the live tree's for exactly that reason. The
+  19 files the previous revision lowered now stop on a **demanded sibling
+  module** refusing first — the `&mut` argument bound under a different name
+  whose readback needs a `let` or statement-position call (`&mut` to `arith`
+  inside `ir.rs`). That class is unchanged by this work and is listed in
+  `DOGFOOD_BLOCKERS.tsv`.
+
+`DOGFOOD_BLOCKERS.tsv` is regenerated from the run recorded above (265 refused
+rows, the snapshot's first blocker per file); class movement stays the metric,
+the whole-file count moves with the tree.
+
+## v0.47 — the `&mut` readback reaches `return` and argument positions; the `arith` wall is not a position
+
+The readback contract (v0.41) emitted copy-in / call / copy-out only where the
+call WAS the statement's own value: a whole `let` initializer or a
+statement-position call. Anywhere else a `&mut` argument bound under a
+different name refused, because the callee's writes would have vanished.
+
+`call_mut_readback` now returns the call's own result temp instead of an
+assignment, and a new `mut_readback_hoist` queues the whole sequence on the
+`pending` channel, which every statement lowering flushes BEFORE the statement
+that reads the temp. Two more positions are exact that way:
+
+- **a `return` value** — `return bump(&mut n, &mut lines);` runs the copies and
+then returns the call's result. Nothing else in the statement evaluates, so
+the hoist is Rust's order.
+- **an argument of another call** — `show(9, bump(&mut n, &mut lines))` hoists
+the readback ahead of `show`. Exactness needs Rust's left-to-right argument
+order to be unobservable, so every SIBLING argument must be a total, pure read
+(`total_pure_cond`: no call, no effect, no panicking index form) AND must not
+mention a name the readback writes (`expr_mentions_any`, a deliberately
+conservative walk). `pair(n, bump(&mut n))` therefore still REFUSES: rustc
+reads `n` (5) before the bump, a hoist would pass 6.
+
+Two exactness holes this closed, both now REFUSING rather than guessing:
+
+- **a type gate on the copied value.** The copies are NAME-keyed, so they are
+exact only for a scalar, a `Vec<scalar>` and a `Set<scalar>`; a
+`BTreeMap`/struct/enum bound under a different name was riding the scalar
+default (a silently wrong copy). It refuses in `call_mut_readback` with the
+message the argument site already had (`t156`).
+- **the call's own argument hoists** were flushed AFTER the call that reads
+their temp (a computed collection argument is bound under a temp NAME).
+`call_mut_readback` now splits them out of `pending` and emits them before the
+call.
+
+Pins (compared against native `rustc` stdout): `t153_mut_readback_positions`
+(return + argument position, `u32` / `Vec<String>` / `BTreeSet<String>`,
+repeat calls, `contains`), plus refusal pins `t154` (impure sibling), `t155`
+(sibling reads the mutated name), `t156` (the Map gate).
+
+Measured: gate **110/141 -> 111/145 match, 0 FAIL, 34 SKIP** (34 refusal pins:
+the 31 previous ones plus the three new; every SKIP backed by a refusal pin),
+refusal pins OK, ingress OK, 14 warnings (unchanged); `cuda_backend.rs` still
+**0 blocked units**.
+
+### Whole-tree: this work moved no file, and the `arith` class was misdiagnosed
+
+Same frozen snapshot as the recorded table (266 `.rs`), previous build vs this
+build, so the file set, bytes and mtimes are identical:
+
+```
+                        LOWERED / 266   verdict changes   first-blocker changes
+  previous build (v0.46)      1                -                   -
+  this build (v0.47)          1                0                   0
+```
+
+Every file keeps its exact verdict and its exact first-blocker string. That is
+the honest result: no file in this tree was FIRST blocked by a `return`- or
+argument-position readback.
+
+And the class this work was asked to take on is not a position class at all.
+22 files' first blocker is "`&mut` argument to `arith` bound under a different
+name ... readback cannot be emitted (line 363)" — line 363 of
+`cuda_backend.rs`, reached through a demanded module. The cause is a NAME
+COLLISION in the whole-crate splice: `cuda_backend.rs` declares
+`fn arith(e, ext_idx, arr_idx, tmp, used, out, mask_fast)` and
+`vulkan_backend.rs` declares a two-parameter `fn arith`; the registry keeps the
+FIRST registration, so cuda's `&mut tmp` lands at an index vulkan's signature
+does not have, and the argument site refuses.
+
+Disproof is a one-line edit to a COPY of that snapshot: move
+`pub mod cuda_backend;` above `pub mod vulkan_backend;` in `lib.rs` and nothing
+else. `lib.rs` then goes 2 blocked units -> 0, and `variable_analysis.rs` and
+`transforms/sub.rs` LOWER (their first blocker disappears). The message names
+a position it is not about — so the v0.46 reading of it as a position class is
+refuted by measurement.
+
+Adopting that declaration order would be a GUESS: exactly one `arith` body is
+registered and emitted, so the other module's calls would dispatch to the wrong
+function (LOWERED here means "emits an A1 module", not "no name collisions").
+The exact fix is per-module fn IDENTITY — mangled names for spliced module
+functions plus a rewrite of that module's own call sites — i.e. the resolver
+`DOGFOOD_BLOCKERS.tsv` already lists. That, not another position, is what
+these 22 files need.
+
+## v0.48 — per-module function identity: the `arith` collision becomes two real functions
+
+v0.47 established that the class first-blocking 22 files was NOT a call position
+but a NAME COLLISION: `cuda_backend.rs` declares
+`fn arith(e, ext_idx, arr_idx, tmp, used, out, mask_fast)` and
+`vulkan_backend.rs` declares a two-parameter `fn arith`, and the registry kept
+the FIRST registration — so cuda's `&mut tmp` was checked against vulkan's
+parameter list, found no slot at that index, and refused. Reordering the
+`pub mod` lines in `lib.rs` made everything lower, and was rejected as a guess:
+one `arith` body would have served two different signatures.
+
+v0.48 gives every free fn its MODULE-QUALIFIED identity instead.
+
+- **Provenance.** `expand_crate` returns `FlatItem { mod_path, item }`,
+  recursive through `mod x;` and (via `flatten_items`) through inline
+  `mod x { .. }`, so every spliced item knows the module it was declared in.
+  A leaf entry that lives inside a crate is itself a module
+  (`render_ext_estree::handlers::argv`); a source with NO crate root is its own
+  crate, so its module path is empty and `crate::x` means its own `mod x`.
+- **Identity.** `fn_identity(mod_path, base)` is `base` at the crate root and
+  `__m__<module>__<base>` inside a module; it is what the definition is
+  REGISTERED and EMITTED under, and `mod_fns`/`fns_by_base` record
+  `(module, name) -> identity` and `name -> every identity declaring it`.
+  Inherent impl methods keep the `Type_method` mangling (a method is owned by
+  its TYPE). Hoisted nested fns carry their parent identity as prefix, so they
+  cannot collide across modules either. Demand-pulled functions get their
+  file's module path, so a pull is not a second unqualified registration.
+- **Resolution.** `resolve_fn_path` runs with `cx.cur_mod` set for the body
+  being lowered (a `ModScope` guard restores it even on a refusal panic):
+  the CURRENT module's own declaration first (Rust's item lookup), then a
+  `use` binding (`use crate::x::f;` and `use super::x::f as g;` are recorded
+  per module — the item pass drops `use`, but it is how a bare name denotes
+  another module's item), then a SINGLE unambiguous declaration anywhere (the
+  splice's flattening; a glob import cannot be resolved exactly). A name that
+  two modules declare and the current module does not own REFUSES with the
+  candidates named — never `first registration wins`.
+- **Qualified paths** resolve through the module table in Rust's order:
+  `crate`/`self`/`super` prefixes are resolved, and a bare prefix can name a
+  child of the current module or a crate-root module. A qualified path that
+  names no module item is NOT resolved by its last segment any more
+  ("`crate::shir::f` means the `shir` module's `f`"): with per-module identity
+  a namesake elsewhere is a different function, so picking one by spelling
+  would be a silent miscompile. It refuses as an unknown function.
+
+Pins, both compared against native `rustc` stdout:
+
+- `t157_module_fn_identity` — three modules declare `arith` with different
+  signatures (3 params with two `&mut`, 2 params, 1 `&str`). It pins each
+  module's OWN bare call (including the `&mut` copy-in/copy-out readback in
+  `wide::run`), a qualified call into a sibling module with a readback, a
+  `use ... as` binding, recursion in two modules with different bodies, and
+  calls from the crate root into all three. Byte-for-byte equal:
+  `a 105 2 1 / b 42 / wide 102 41 1 / ... / f 3 200 / ...`
+- `t158_module_fn_ambiguous_refuse` — a bare `dup` two modules declare, called
+  from a scope that owns neither: REFUSES, naming both declarations.
+
+Measured: gate **111/145 -> 112/147 match, 0 FAIL, 35 SKIP** (35 refusal pins;
+refusal pins OK, ingress OK). The real `src/cuda_backend.rs` now emits BOTH
+`__m__cuda_backend__arith` and `__m__vulkan_backend__arith`, with 24 calls to
+the first and 9 to the second inside the same module — each body's calls reach
+its own signature.
+
+### Whole-tree: 1 -> 54 lowered, no regression, the class gone
+
+Same frozen snapshot (266 `.rs`), before = the v0.47 build, after = this one:
+
+```
+                          LOWERED / 266   refused
+  before (v0.47)                1            265
+  after  (v0.48)               54            212
+
+  files lowered before, refused after:  NONE
+  files newly lowered:                  53
+  both lower: 1 (cuda_backend.rs)   both refuse: 212
+```
+
+Required targets, verified individually on that snapshot with no edit to the
+tree: `lib.rs` **2 blocked units -> 0**, `variable_analysis.rs` LOWERED,
+`transforms/sub.rs` LOWERED — and the same 22 files that carried the `arith`
+first blocker now lower.
+
+First-blocker class movement over all 266 files:
+
+```
+  `&mut` argument to `arith` ... readback cannot be emitted   20 -> 0
+  call to unknown function (a name the flattening could not place)  67 -> 18
+  reborrow into `X`'s parameter (the largest remaining wall)   26 -> 27
+  NEW message class introduced by this change                   0 -> 1
+```
+
+The one new message class is the explicit ambiguity refusal, and it fires in
+the file that previously refused at the SAME site as "call to unknown function
+`census`" (`shir_passes/list_profile/mod.rs`): a better diagnosis of an
+already-blocked call, not a new wall. Every other remaining first blocker is a
+pre-existing refusal kind; files like `pipeline_native/capabilities/fileops.rs`
+moved from "unknown function" to a DEEPER construct in the same file
+("pattern kind"), which is what resolving the call bought them.
+
+Method note, because it decides how much the numbers mean: the before run
+reused the clean-lowering verdict cache the previous build had filled, while
+the after run cleared `/tmp/rust-frontend-clean-cache.json` so every gated
+module's splice verdict was recomputed by the new binary. Per-file verdicts are
+computed fresh in both runs; the cache only decides which modules JOIN the
+splice, so the verdict delta (1 -> 54) is not a cache artifact — re-running five
+newly-lowered files with the warm cache reproduces LOWERED.
+
+LIMITATION reconfirmed while pinning recursion: a function parameter is a
+store NAME, so a recursive call clobbers the caller's copy of it (the
+documented "params share the global store" rule). `t157` therefore reads the
+recursive CALL's result, not a parameter, after the call — the pin tests name
+resolution, not that pre-existing limitation. A cosmetic wart too: a refusal
+about a module fn quotes its identity (`__m__transforms__arith_forms__...`)
+rather than `module::name`.
+
+## v0.49 — the reborrow: a `&mut` passed on is the caller's location
+
+A `&mut` parameter handed to a callee that also takes `&mut` — `bump(n)` inside
+`fn twice(n: &mut i64)` — is a REBORROW (Rust auto-reborrows); the callee's
+writes belong to the caller's `n`. The store keys ONE location per NAME, so the
+callee's slot `p` was a different location and v0.41 refused unless the names
+matched. Worse, a bare COLLECTION argument never reached that refusal: the
+collection shortcut ("an array argument travels as its store NAME") ran first,
+and a `&mut` parameter never binds its positional, so the callee read nothing
+at all. Both are now one rule, decided before the shortcut:
+
+- `mut_arg_src` recognises the two shapes that bind a caller LOCATION: an
+explicit `&mut x` (and `&mut *p`, unwrapped to `p` — the deref is erased) and a
+bare `p` in a `&mut` parameter position.
+- `call_mut_readback` copies for both: **copy-in** (callee's slot <- caller),
+the call, **copy-out** (caller <- callee's slot). That is the v0.41 rule, and it
+is exact because Rust's borrow rules forbid the caller observing the variable
+while the borrow is live. Recursion and transitive chains need no extra rule:
+each level's copy-out feeds the next level's copy-in (`t160`, `t161`).
+- The POSITIONAL of a reborrowed parameter is the callee's own slot
+(`slot_value`). A `&mut` parameter is never bound from its positional, and
+passing the caller's name there was the silent-drop bug above.
+- `mut_rw` is now `Option<callee identity>` instead of a bool: a NESTED call
+can no longer inherit the permission to skip the copies.
+- The readback exists where the v0.41/v0.47 machinery exists — a whole `let`
+initializer, a statement-position call, a `return` value, a total-pure
+argument position — plus one addition: the RHS of `|=` / `&=` on a proven
+bool (`c |= stmt(st)`, the transform passes' whole shape) is hoisted ahead of
+its temp. Refuses if the RHS reborrows the assigned variable.
+
+### Locations, and the two shapes that do not have one
+
+The copy is exact only where the argument NAMES a location.
+
+* a STORE location (a parameter, a `let`): a scalar, `Vec<scalar>`, `Set<scalar>`
+  copy by name; a RECORD copies with `setVar` (an `Assign` would String()-coerce
+  the object away) and therefore aliases the same JS object (`t164`).
+* a HANDLE (`cx.elems`: a loop element, a match-bound field): there is no store
+  slot, so `pn == an` is NOT the same location and the copy-in is always
+  emitted, from the ELEMENT EXPRESSION. A record element is a JS object, so
+  the copy-in aliases it and no copy-out is needed — a whole-value write
+  through the parameter (`*p = ..`) does not lower at all ("write through a
+  `&mut` collection reference").
+* anything else REFUSES, loudly and specifically:
+  * a Map parameter (`t162`) — an assoc store keyed by name has no copy the
+    handle protocol would honour;
+  * a SCALAR loop element (`t165`) — the loop COPIES the element into a store
+    slot, so a write through the callee lands where nothing reads it. Measured
+    before the refusal: `for x in v.iter_mut() { inc(x) }` printed `1 2` where
+    `rustc` prints `2 3`. That is a silent miscompile, so the shape refuses.
+
+Pins (all printed lines compared byte-for-byte with native `rustc`):
+
+- `t135` (converted from a refusal pin: the shape it pinned now lowers),
+  `t159` (scalar + `Vec<String>` reborrow, two calls, write visible after
+  return), `t160` (two-level transitive, scalar and Vec), `t161` (mutual
+  recursion: `ping`/`pong` reborrow into each other at every depth; `v 46`,
+  `w 42`), `t164` (record through a store location: `5 7`).
+- `t162` (Map reborrow refuses), `t165` (scalar loop element refuses).
+
+Measured: gate **112/147 -> 117/153 match, 0 FAIL, 36 SKIP** (refusal pins OK,
+ingress OK).
+
+### Whole-tree: the reborrow class 27 -> 13, and LOWERED did NOT rise
+
+Same frozen snapshot (266 `.rs`), both runs with a COLD clean-lowering cache:
+
+```
+                       LOWERED / 266
+  before (v0.48)             54
+  after  (v0.49)             54
+
+  lowered before, refused after:  NONE
+  newly lowered:                  NONE
+
+  first-blocker class                       v0.48  v0.49
+  reborrow ...                                27     13
+  method `X` on receiver                       26     28
+  call to unknown function                     18     17
+  method on interior-mutable receiver          10     10
+  method on array receiver                      9      9
+  expression kind `X`                           7      8
+  for-loop iterator (non-range)                 -      7
+```
+
+Stated plainly because it is the number the census exists for: **the reborrow
+wall is halved but no file crossed the finish line.** The other 14 files did
+not fail for a new reason — they now stop at a wall that was always behind the
+reborrow (receiver methods, for-loop iterators, `expr` kinds, `array index`,
+`write through a `&mut` collection reference`), which is why the method and
+iterator classes each grew by exactly the files that moved on. Both backends
+`src/cuda_backend.rs` and `src/vulkan_backend.rs` still lower.
+
+The 13 remaining reborrow rows, accounted for one by one: 7 are POSITION
+refusals (a reborrow in a match-arm body or an operand, where the copies cannot
+be hoisted: `estree.rs`, `transforms/arith_forms.rs` [also `&mut Vec<IrStmt>`, a
+Vec of records whose copy would drop a `push`], `transforms/bc_float_clean.rs`
+[likewise], `transforms/const_str_cmp_fold.rs`, `transforms/seq_range_for.rs`,
+`transforms/split_set.rs`, `transforms/string_accumulator.rs`); 4 are SCALAR
+`for`-loop elements (`transforms/const_capture_fold.rs`, `transforms/grep_o.rs`,
+`transforms/ternary_desugar.rs`, `transforms/test_simplification.rs`); 2 are
+non-record element handles (`shir_passes/strip.rs`,
+`transforms/isolate_accumulate.rs`).
+
+What a rise would need is NOT more reborrow: it is (a) a writable ELEMENT place
+so a scalar loop element can carry a write back, and (b) `&mut Vec<record>`
+readback, which is exact only if the callee cannot `push` (a Vec copy is an
+element copy, so an append would vanish). Both are new features with their own
+proofs, and inventing them to raise a count would be the guess this project
+refuses.
+
+## v0.50 — four proofs made exact, and the first file across the line
+
+v0.49 halved the reborrow wall and moved no file; v0.50 adds no construct at
+all. It closes four places where the frontend HAD the fact and threw it away,
+and the cheapest blocked file in the snapshot —
+`pipeline_native/capabilities/unset.rs`, 53 lines, one `emit` — was blocked by
+exactly that:
+
+- **a qualified call's return type.** `infer_ty` consulted `cx.fn_rets` only
+  under `if let Some(id) = single_path(p2)`, i.e. a SINGLE-SEGMENT path. Every
+  `crate::ir::grep_lit_str(w)` / `super::x::f(w)` therefore typed as `Unknown`
+  however exactly the callee resolved. `resolve_fn_path` has been per-module
+  exact since v0.48, and the CALL lowering already used it; only the type
+  query did not. A qualified call now carries its declared Ty exactly like a
+  bare one.
+- **`let x = f()?;` binds the INNER type.** Under the store's `None` = `""`
+  convention `Some(v)` IS `v`, and `?` has already turned `None` into an early
+  return, so the binding's Ty is the Option's inner type. Both `let` paths
+  that handle `?` hard-coded `Ty::Unknown`. Without it `name.starts_with('-')`
+  — a table entry that only needs a proven `str` — refused for want of a proof
+  that was one `?` away.
+- **`?` propagates by RETURNING inside a function.** The dedicated
+  `let x = expr?;` path emitted `Exit`, the whole-process exit, for the `None`
+  case — even inside a function whose caller expects the `None` marker. Found
+  by the pin rather than by the census: `t168` printed NOTHING where rustc
+  printed the `None` arm. Inside a function it now emits `Return ""` like the
+  generic `try_prop` path; at the top level it stays `Exit`.
+- **the `use`-binding pass runs again AFTER the demand pulls.** A `use` that
+  names a declaration in a module the harvest GATED OUT can only bind once
+  that module is pulled. `shir_passes/list_profile/mod.rs` does
+  `pub use census::{.., census}` and `shir_passes::scoped_hoist` also declares
+  `census`, so before the second pass the bare `census(prog)` was a v0.48
+  ambiguity refusal naming both candidates; now the binding exists and the
+  call resolves to `list_profile::census`.
+
+Pins (every printed line compared byte-for-byte with native `rustc`):
+
+- `t166_qualified_call_ret_ty.rs` — `let n = words::lit(e)?;` then
+  `n.starts_with('-')`, three calls covering `Some(true)`, `Some(false)` and
+  `None`: `a true` / `b false` / `c none`.
+- `t167_use_binding_beats_ambiguity.rs` — two modules declare `census`, one
+  `pub use self::census::census`; the bound call and the qualified namesake
+  print `6 105`, i.e. each reached its OWN function. (The tree spells the path
+  `census::{..}` — that crate is edition 2015, where a bare first segment is
+  the current module; `self::` is the same resolution and compiles under
+  today's rustc.)
+- `t168_try_in_loop_returns.rs` — `?` inside a `for` loop plus a `return None`
+  mid-loop: `a x,y` and `b none`. This is the pin that caught the `Exit` bug;
+  before the fix the JS printed nothing at all.
+
+Measured: gate **117/153 -> 120/156 match, 0 FAIL, 36 SKIP** (refusal pins OK,
+ingress OK). No refusal was weakened: a bare name with two declarations and NO
+`use` binding still refuses with both candidates named, the reborrow refusals
+are untouched, and nothing here makes an unproven receiver look proven — the
+type comes from the callee's own declared return type and from `?`'s own
+guarantee.
+
+### Whole-tree: 54 -> 55, the first file across
+
+Same frozen snapshot (266 `.rs`), both runs with a COLD clean-lowering cache:
+
+```
+                        LOWERED / 266
+  before (v0.49)             54
+  after  (v0.50)             55
+
+  lowered before, refused after:  NONE
+  newly lowered:                  pipeline_native/capabilities/unset.rs
+                                  (v0.49 blocker: method `starts_with` on receiver)
+
+  first-blocker class                       v0.49  v0.50
+  method `X` on receiver                       47     45
+  call to unknown function                     17     17
+  reborrow ...                                 13     13
+  expression kind `X`                           9      9
+  for-loop iterator (non-range)                 7      7
+  tuple-struct pattern                          6      6
+  condition expression                          4      4
+  split on a non-string receiver                4      4
+```
+
+Two first-blocker TEXTS disappeared and none appeared: the `census` ambiguity
+refusal (now a binding) and `method `starts_with` on receiver` (now a proven
+prefix test). Three files moved, each onto a wall the frontend already refused
+elsewhere — no new class:
+
+```
+  pipeline_native/capabilities/unset.rs
+      method `starts_with` on receiver  ->  LOWERED
+  shir_passes/list_profile/mod.rs
+      `census` ambiguity                ->  combinator closure with a statement body
+  pipeline_native/capabilities/sort.rs
+      method `chars` on receiver        ->  irrefutable match arm before later arms
+                                            (a text two files already carried in
+                                             v0.48 and v0.49 alike)
+```
+
+`src/cuda_backend.rs` and `src/vulkan_backend.rs` still lower. The 13 reborrow
+sites are byte-identical to v0.49 and named one by one in
+`DOGFOOD_BLOCKERS.tsv` (7 POSITION, 4 scalar `for`-loop element, 2 non-record
+element handle).
+
+What each remaining class costs, plainly:
+
+- **reborrow, 13** — 7 POSITION refusals need the copy-in/copy-out hoisted to
+  statement position (a real lowering feature, and two of them reborrow
+  `&mut Vec<IrStmt>`, where a Vec copy would drop the callee's `push`
+  outright); 4 scalar `for`-loop elements need a writable ELEMENT place
+  (without one the write lands where nothing reads it — a measured silent
+  miscompile, `1 2` against rustc's `2 3`); 2 are non-record element handles.
+- **method on receiver, 45** — one semantics decision per method. The
+  PROOF-shaped ones (`starts_with`, `ends_with`, `chars`, ...) can fall one at
+  a time as type provenance improves; the rest (`.as_mut`, `.ok_or_else`,
+  `.expect`) need runtime semantics sh2perl does not define, so they are
+  refused rather than guessed.
+- **call to unknown function, 17** — a call into a module the harvest gated
+  out that no pull reached, or a path naming a trait/assoc item.
+- **for-loop iterator, 7 / expression kind, 9** — `.chain`/`.skip`/`.peekable`
+  and `match` in expression position; each is its own lowering.
+- **tuple-struct pattern 6, condition expression 4, split-on-non-string 4** —
+  small, distinct, and each needs a proof the frontend does not yet have.
+
+`unset.rs` has no `main`, so it has no runtime pin of its own: its lowering
+rests on the semantics `t166` and `t168` pin (the `?` payload type, the prefix
+test, and `?`-in-a-function returning rather than exiting). Stated because a
+census count is a verdict on lowering, not a proof of behaviour.
+
+### v0.51 — a match-arm body is a statement position (reborrow class 13 -> 10)
+
+v0.50 closed four proofs and moved one file; the reborrow class stayed at 13.
+v0.51 converts ONE reborrow shape: **a match-arm body is a statement
+position.** The arm already owns a statement list (`then`: the pattern's
+bindings, then the guard, then the body) that runs before the arm's value, and
+the pattern's bindings are in scope inside it — so the copy-in / call /
+copy-out sequence is hoisted INTO the arm and the call's result temp becomes
+the arm's value. That is the shape the census named in
+`IrStmt::Redirect { inner, .. } => transform(inner)` and
+`IrStmt::Assign { expr, .. } => transform_expr_stmt(expr)`.
+
+Two exactness rules came out of building it, both measured:
+
+- the hoist is emitted for the VAR and RET arm targets only. The UNIT target
+  already lowers its body as a statement and emits its own readback; running
+  both emitted the call **twice** (a `Vec` push inside an arm reported length
+  4 where rustc prints 3).
+- the copy-out must carry a callee's `push`. `t170` pins exactly that:
+  `3 3 9` (length inside the callee, length at the caller, the pushed element)
+  — a readback that copied elements without the append prints `2 2`.
+
+Pins (printed output compared byte-for-byte with native `rustc`):
+
+- `t169_arm_body_reborrow.rs` — `S::A { c } => peek(c)`: the arm body IS the
+  call, the argument is an enum-payload FIELD (a handle), so the copy-in fills
+  the callee's slot from the field expression. Prints `5`; an empty slot
+  reads 0.
+- `t170_arm_body_vec_push.rs` — the `&mut Vec<...>` push through a reborrow
+  (`out` -> parameter `v`) at an arm body: `3 3 9`.
+- `t171_reborrow_arg_position_refuse.rs` — the widening does NOT reach
+  argument positions: `println!("{}", go(&mut a))` still refuses, naming the
+  callee, the parameter and the position. (Refusal pin.)
+
+Measured: gate **120/156 -> 122/159 match, 0 FAIL, 37 SKIP** (refusal pins OK,
+ingress OK).
+
+#### Whole-tree: reborrow 13 -> 10, LOWERED held at 55
+
+Same frozen snapshot (266 `.rs`), cold cache on both sides:
+
+```
+                        v0.50   v0.51
+  LOWERED / 266            55      55
+  refused                 211     211
+  lowered before, refused after: NONE
+  newly lowered:                 NONE
+
+  reborrow first-blockers   13      10
+  for-loop iterator          7       8     (moved-on files)
+  `&mut` of a non-variable   3       4     (moved-on files)
+  every other class        unchanged
+```
+
+The three converted sites now stop at a wall the frontend already had:
+`transforms/const_str_cmp_fold.rs` -> `for-loop pattern (destructuring not
+supported)`, `transforms/seq_range_for.rs` -> `for-loop iterator`,
+`transforms/split_set.rs` -> ``&mut` of a non-variable`. The first of those is
+the one first-blocker TEXT that appears for the first time in this
+measurement; it is a PRE-EXISTING refusal the file only now reaches, not a
+wall v0.51 added. `src/cuda_backend.rs` and `src/vulkan_backend.rs` still
+lower.
+
+#### What each remaining reborrow site still costs (10)
+
+- **POSITION, 3** — `estree.rs` refuses inside a closure body handed to
+  `visit_exprs` (a closure with a statement body is its own wall, so there is
+  no statement list to hoist into); `transforms/string_accumulator.rs`
+  reborrows `refused` from a shape whose statements are not a lowerable list
+  where the value is consumed.
+- **an ENUM-PAYLOAD `Vec<...>` bound under a different name, 2** —
+  `transforms/arith_forms.rs` and `transforms/bc_float_clean.rs` reborrow
+  `inner`, a `Vec` payload of `IrStmt`. `IrStmt` is declared in a module the
+  harvest gates out, so the payload type is Unknown, and no exact name-keyed
+  copy exists for it: the runtime's `setArray` SPLICES the argument's elements
+  into the existing array, so a copy-in/copy-out pair would double-count
+  elements. A Vec copy is only pinned for `Vec<scalar>` (`t159`); the
+  `&mut Vec<...>` push-through-reborrow is exact only in the same-name and
+  store-location cases (`t159`, `t170`). Making these two exact needs either
+  the payload type (a cross-module enum table) or a replace-not-splice runtime
+  member.
+- **a scalar or unproven `for`-loop element, 4** —
+  `transforms/const_capture_fold.rs`, `transforms/grep_o.rs`,
+  `transforms/ternary_desugar.rs`, `transforms/test_simplification.rs`. The
+  loop copies the element into a store slot, so a write through the callee
+  lands where nothing reads it (measured silent miscompile: `1 2` where rustc
+  prints `2 3`). Carrying it back needs an ELEMENT WRITE, which is its own
+  wall in this frontend (`assignment target (only plain variables are
+  supported)`), so the refusal stays.
+- **a loop element that is a handle but with an unprovable type, 2** —
+  `shir_passes/strip.rs`, `transforms/isolate_accumulate.rs`. Aliasing (the
+  only exact model for a handle) is sound only when the value is an object; a
+  scalar element aliased that way would silently lose the write, so the type
+  must be proven a record/enum/tuple/array before this can lower.
+
+### v0.52 — the element-type proof (reborrow class 10 -> 5)
+
+The largest remaining reborrow family was a `for`-loop element whose OWN type
+this frontend cannot prove: the loop copies the element into a store slot with
+no way to write back, so a reborrow of it refused. But the type is provable
+somewhere else — **the callee's declared parameter type**. Rust rejected the
+call unless the argument's type matched it, so at the call site that signature
+IS the element's type. v0.52 uses that proof:
+
+- every fn identity now records its parameter types (`fn_param_tys`), and
+  `callee_param_ty(callee, i, cx)` resolves them at the reborrow.
+- when that proven type is a **record, enum or tuple**, the store value IS the
+  JS object, so the reborrow ALIASES the collection's own element: the loop
+  element becomes a HANDLE (copy-in from the element expression, no copy-out),
+  and a callee's field writes land on the caller's element. A whole-value write
+  through the parameter still refuses, exactly as before.
+- a handle whose own type was unproven takes the proven type, so the exactness
+  gate can accept it on evidence instead of a guess.
+- **arrays are excluded on purpose.** A nested `Vec<..>` element is a native
+  JS array; `setVar` cannot carry it by reference and `setArray` splices, so
+  aliasing loses the callee's `push` — measured: rustc `5`, JS `0`. Array
+  elements keep refusing (`t174`), and so does a `&mut Vec<record>` bound under
+  a different name (`t175`): there is no exact Vec copy either.
+
+Pins (printed output byte-for-byte with native `rustc`):
+
+- `t172_element_type_proof.rs` — the alias `type C = Ctr` hides the element
+  type (the same situation as a `Vec<..>` payload of a gated-out type), the
+  callee's `&mut Ctr` recovers it, and the sum of both records prints `12`; a
+  store copy would read `""` and print 0.
+- `t173_element_type_proof_recursive.rs` — the same element reborrowed
+  RECURSIVELY (`deep(c, 3)`): `4`.
+- `t174_vec_element_refuse.rs` / `t175_vec_reborrow_other_name_refuse.rs` —
+  refusal pins for the two shapes left refusing at this boundary.
+
+Measured: gate **122/159 -> 124/163 match, 0 FAIL, 39 SKIP** (refusal pins OK,
+ingress OK).
+
+#### Whole-tree: reborrow 10 -> 5, LOWERED held at 55
+
+```
+                        v0.51   v0.52
+  LOWERED / 266            55      55
+  refused                 211     211
+  lowered before, refused after: NONE
+  newly lowered:                 NONE
+
+  reborrow first-blockers   10       5
+  write through a &mut coll. 3       5     (moved-on files)
+  binary operator in arith.  7       8     (moved-on file)
+  every other class        unchanged
+```
+
+Five sites converted (`grep_o`, `test_simplification`, `const_capture_fold`,
+`ternary_desugar`, `strip.rs`), each now stopped by a wall the frontend already
+had: `write through a `&mut` collection reference` (2), `binary operator in
+arithmetic`, `irrefutable match arm before later arms`, `call to unknown
+function `std::mem::take``. Two first-blocker TEXTS are new to that position
+and both are PRE-EXISTING refusals a moved-on file merely now reaches: the
+`call to unknown function` family (new callee path) and the
+`bound under a different name where no exact location copy exists` reborrow
+message that `arith_forms`/`bc_float_clean` already carried —
+`isolate_accumulate` now reaches it at its second site (its loop element
+converted, its `&mut Vec` parameter did not). No refusal was added or widened.
+
+#### What each remaining reborrow site still costs (5)
+
+- **POSITION, 2** — `estree.rs` refuses inside the closure body handed to
+  `visit_exprs` (a closure with a statement body is its own wall, so there is
+  no statement list to hoist into); `transforms/string_accumulator.rs`
+  reborrows `refused` in the nested `walk` helper's match arm and is still
+  stopped at the position check. Converting either needs the closure/nested-fn
+  lowering to expose a statement list, not a new permission.
+- **an UNPROVEN `Vec<..>` PARAMETER bound under a different name, 3** —
+  `transforms/arith_forms.rs` and `transforms/bc_float_clean.rs` (`inner`, an
+  enum-payload `Vec`), `transforms/isolate_accumulate.rs` (`recurse_body`, the
+  same shape from a pattern-bound field). Two independent gaps: the payload
+  type lives in a module the harvest gates out (so the copy cannot be typed),
+  and even with a type there is no exact array primitive — `setVar` drops a
+  native array and `setArray` splices, which is the measured rustc `5` versus
+  JS `0` that `t174` pins. An exact conversion needs a replace-not-splice
+  runtime member (or an element-identity-aware copy), not a relaxed check.
+
 ## Gate
 
 `make test` = refusal pins + ingress acceptance (`debashc

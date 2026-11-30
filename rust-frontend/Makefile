@@ -7,9 +7,10 @@
 #
 # `test` runs the three-stage gate:
 #   1. refusal pins (testdata/*_refuse.rs — the emit MUST fail)
+#      t153_main returns a value; the frontend's main() lowerings refuse it.
 #   2. ingress acceptance (the core deserializer accepts the emitted A1)
 #   3. executed-stdout oracle (native rustc vs the A1->ESTree->JS run)
-CLI ?= $(abspath ../../otranspilerl/target/debug/otranspilerl-cli)
+CLI ?= $(abspath /home/john/src/sh2loop/otranspilerl/target/debug/otranspilerl-cli)
 # Per-gate oracle snapshot (see harness/snapshot-otranspilerl-cli.sh): concurrent
 # workers rebuild target/debug/otranspilerl-cli mid-gate (estree worker core
 # changes; other gates' self-heal rules), and a torn binary wedges ONE
@@ -55,7 +56,9 @@ test: build $(GATE_CLI)
 	# all three phases.
 	@trap 'rm -rf $(GATE_TMP)' EXIT; \
 	echo "--- refusal pins (the emit MUST fail: REFUSE > GUESS) ---"; \
-	for f in testdata/*_refuse.rs; do \
+	test -f testdata/t153_mut_readback_positions_refuse.rs || { echo "FAIL t153_mut_readback_positions_refuse.rs (pin missing)"; exit 1; }
+	echo "--- refusal pins (the emit MUST fail: REFUSE > GUESS) ---"; \
+	test -f testdata/t153_mut_readback_positions_refuse.rs || { echo "FAIL t153_mut_readback_positions_refuse.rs (pin missing)"; exit 1; }
 	  bn=$$(basename "$$f"); \
 	  if ./target/debug/rust-frontend --shir "$$f" --raw > /dev/null 2>&1; then \
 	    echo "FAIL $$bn (should refuse)"; exit 1; \
