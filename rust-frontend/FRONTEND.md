@@ -4079,6 +4079,18 @@ t46_methods, t53_iter_collect, t56_enumerate_rev, t58_iter_skip.
 
 - **Gate: 131/149 match, 0 FAIL, 18 SKIP.**
 
+## v0.74 — the ASCII predicate family on a one-char receiver
+
+`is_ascii_alphabetic()` joins the already-lowered digit/alphanumeric
+predicates. A char is one code point, so membership in the ASCII letter
+class is exactly the Rust predicate (a non-ASCII letter is absent from
+the class and answers false) — the same `strContains` op the digit arm
+uses. The type table proves the result `Bool` for a proven or unknown
+string receiver. Pinned by t139 (the `for c in ['a', 'Z', …]` loop plus
+literal receivers).
+
+- **Gate: 133/151 match, 0 FAIL, 18 SKIP.**
+
 ## Gate
 
 `make test` = refusal pins + ingress acceptance (`otranspilerl-cli -

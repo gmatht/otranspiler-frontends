@@ -4558,7 +4558,7 @@ fn infer_ty(e: &syn::Expr, cx: &Cx) -> Ty {
                 // value lowering's Str arm fires on the resulting Str.
                 "to_string" if matches!(rty, Ty::Str | Ty::Unknown) => Ty::Str,
                 "to_string" if matches!(rty, Ty::Int) => Ty::Str,
-                "is_ascii_alphanumeric" | "is_ascii_digit" if matches!(rty, Ty::Str | Ty::Unknown) => Ty::Bool,
+                "is_ascii_alphanumeric" | "is_ascii_alphabetic" | "is_ascii_digit" if matches!(rty, Ty::Str | Ty::Unknown) => Ty::Bool,
                 "chars" if matches!(rty, Ty::Str) => Ty::Arr(Some(Box::new(Ty::Str)), None),
                 "len" if matches!(rty, Ty::Str | Ty::Unknown) => Ty::Int,
                 "len_utf8" if matches!(rty, Ty::Str) => Ty::Int,
@@ -12739,6 +12739,19 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                             "func": "strContains", "purity": "PureCpu", "type": "Call"
                         });
                     }
+                    // The alphabetic twin: a char is one code point, so
+                    // membership in the ASCII letter class is exactly
+                    // `is_ascii_alphabetic` (non-ASCII letters are absent
+                    // from the class and answer false, as Rust does).
+                    "is_ascii_alphabetic" if m.args.is_empty() => {
+                        return json!({
+                            "args": [
+                                str_lit("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+                                value_expr(&m.receiver, cx),
+                            ],
+                            "func": "strContains", "purity": "PureCpu", "type": "Call"
+                        });
+                    }
                     _ => {}
                 }
             }
@@ -12757,6 +12770,15 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                     "is_ascii_digit" => {
                         return json!({
                             "args": [str_lit("0123456789"), value_expr(&m.receiver, cx)],
+                            "func": "strContains", "purity": "PureCpu", "type": "Call"
+                        });
+                    }
+                    "is_ascii_alphabetic" => {
+                        return json!({
+                            "args": [
+                                str_lit("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+                                value_expr(&m.receiver, cx),
+                            ],
                             "func": "strContains", "purity": "PureCpu", "type": "Call"
                         });
                     }
