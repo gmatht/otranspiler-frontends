@@ -9,7 +9,7 @@
 #   1. refusal pins (testdata/*_refuse.rs — the emit MUST fail)
 #   2. ingress acceptance (the core deserializer accepts the emitted A1)
 #   3. executed-stdout oracle (native rustc vs the A1->ESTree->JS run)
-CLI ?= $(abspath ../../otranspilerl/target/debug/otranspilerl-cli)
+CLI ?= $(abspath ../../../otranspilerl/target/debug/otranspilerl-cli)
 # Per-gate oracle snapshot (see harness/snapshot-otranspilerl-cli.sh): concurrent
 # workers rebuild target/debug/otranspilerl-cli mid-gate (estree worker core
 # changes; other gates' self-heal rules), and a torn binary wedges ONE
@@ -30,7 +30,7 @@ GATE_TMP := $(if $(filter test worker,$(MAKECMDGOALS)),$(shell mktemp -d /tmp/ru
 GATE_CLI := $(GATE_TMP)/otranspilerl-cli
 
 $(GATE_CLI): $(CLI)
-	@bash "$(abspath ../../harness/snapshot-otranspilerl-cli.sh)" $(CLI) $@ \
+	@bash "$(abspath ../../../harness/snapshot-otranspilerl-cli.sh)" $(CLI) $@ \
 	  || { echo "FAIL: no verified otranspilerl-cli snapshot (concurrent rebuild?)"; exit 1; }
 
 .PHONY: all build test worker clean
@@ -45,7 +45,7 @@ build:
 # demand; the oracle is read-only here (the snapshot rule then verifies
 # a stable copy of it).
 $(CLI):
-	cd $(abspath ../../otranspilerl) && cargo build --bin otranspilerl-cli
+	cd $(abspath ../../../otranspilerl) && cargo build --bin otranspilerl-cli
 
 test: build $(GATE_CLI)
 	# GATE_TMP is a per-invocation mktemp dir; without a trap the worker's
@@ -75,7 +75,7 @@ test: build $(GATE_CLI)
 	  fi; \
 	done; \
 	echo "--- executed-stdout comparison (native rustc vs JS/ESTree) ---"; \
-	bash "$(abspath ../../harness/frontend-stdout.sh)" rust ./target/debug/rust-frontend testdata "$(GATE_CLI)" || exit 1
+	bash "$(abspath ../../../harness/frontend-stdout.sh)" rust ./target/debug/rust-frontend testdata "$(GATE_CLI)" || exit 1
 
 worker: test
 	@echo "rust-frontend worker gate: refusals + ingress acceptance + executed-stdout passed"

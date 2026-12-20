@@ -6,7 +6,7 @@
 # Scope = frontends/rust-frontend/ + harness/* (never the core).
 set -euo pipefail
 cd "$(dirname "$0")"
-WORKSPACE="$(cd ../.. && pwd)"
+WORKSPACE="$(cd ../../.. && pwd)"
 LOG="$WORKSPACE/loop-frontend-rust-frontend.log"
 # Worker cgroup enrollment (harness/WorkerPool.pm): this frontend worker
 # runs inside sh2workers; best-effort (unprivileged WSL -> cooperative).
