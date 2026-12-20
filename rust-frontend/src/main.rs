@@ -12825,53 +12825,83 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                     }
                 }
             }
-            // `arr.all(|x| pred)` — boolean terminal over an array receiver:
-            // true iff every element satisfies pred. Lowered as a hoisted
-            // while-loop that short-circuits on the first false element,
-            // mirroring the collect-chain loop shape. Only proven Str
-            // element arrays with a single-ident closure whose body
-            // infers to Bool are supported (REFUSE > GUESS for the rest).
-            if rust_name == "all" && m.args.len() == 1 {
+            // `arr.all(|x| pred)` / `arr.any(|x| pred)` — boolean
+            // terminals over an array receiver: true iff every / some
+            // element satisfies pred. Lowered as a hoisted while-loop
+            // that short-circuits on the first false (all) or true
+            // (any) element, mirroring the collect-chain loop shape.
+            // Only proven Str/Int element arrays with a single-ident
+            // closure whose body infers to Bool are supported
+            // (REFUSE > GUESS for the rest).
+            if (rust_name == "all" || rust_name == "any") && m.args.len() == 1 {
+                let want_all = rust_name == "all";
                 if let syn::Expr::Closure(c) = &m.args[0] {
                     if let Ty::Arr(Some(elem), _) = &recv_ty {
-                        if matches!(elem.as_ref(), Ty::Str) {
+                        if matches!(elem.as_ref(), Ty::Str | Ty::Int) {
                             if let Some(syn::Pat::Ident(pi)) = c.inputs.first() {
                                 if c.inputs.len() == 1 {
                                     let pname = pi.ident.to_string();
                                     // register the param type before the
                                     // body's bool inference (rustc proved
-                                    // the element is a Str here)
+                                    // the element type here)
                                     let prev = cx.vars.borrow().get(&pname).cloned();
-                                    cx.vars.borrow_mut().insert(pname.clone(), Ty::Str);
+                                    cx.vars
+                                        .borrow_mut()
+                                        .insert(pname.clone(), elem.as_ref().clone());
                                     if matches!(infer_ty(&c.body, cx), Ty::Bool) {
+                                        // Isolate this quantifier's hoists
+                                        // from anything a PREVIOUS argument
+                                        // already left pending: bool_value
+                                        // drains cx.hoist into the loop BODY,
+                                        // so a shared slot would nest them
+                                        // (and the loop would test its own
+                                        // setup before it had run).
+                                        let outer = std::mem::take(&mut *cx.hoist.borrow_mut());
                                         let src_val = value_expr(&m.receiver, cx);
-                                        let srctmp = fresh_tmp(cx, "__sh2allsrc");
+                                        let mut setup: Vec<Value> =
+                                            std::mem::take(&mut *cx.hoist.borrow_mut());
+                                        let srctmp = fresh_tmp(cx, "__sh2qsrc");
                                         cx.vars.borrow_mut().insert(srctmp.clone(), recv_ty.clone());
-                                        cx.hoist.borrow_mut().push(set_array_stmt(&srctmp, vec![src_val]));
-                                        let restmp = fresh_tmp(cx, "__sh2all");
+                                        setup.push(set_array_stmt(&srctmp, vec![src_val]));
+                                        let restmp = fresh_tmp(cx, "__sh2q");
                                         cx.vars.borrow_mut().insert(restmp.clone(), Ty::Bool);
-                                        cx.hoist.borrow_mut().push(assign_stmt(&restmp, str_lit("true")));
-                                        let idx = fresh_tmp(cx, "__sh2alli");
-                                        let lenv = fresh_tmp(cx, "__sh2alln");
+                                        setup.push(assign_stmt(
+                                            &restmp,
+                                            str_lit(if want_all { "true" } else { "false" }),
+                                        ));
+                                        let idx = fresh_tmp(cx, "__sh2qi");
+                                        let lenv = fresh_tmp(cx, "__sh2qn");
                                         cx.vars.borrow_mut().insert(idx.clone(), Ty::Int);
                                         cx.vars.borrow_mut().insert(lenv.clone(), Ty::Int);
-                                        cx.hoist.borrow_mut().push(assign_stmt(
+                                        setup.push(assign_stmt(
                                             &lenv,
                                             json!({"type": "Call", "func": "arrayLen", "purity": "PureCpu", "args": [str_lit(&srctmp)]}),
                                         ));
-                                        cx.hoist.borrow_mut().push(assign_stmt(&idx, str_lit("0")));
+                                        setup.push(assign_stmt(&idx, str_lit("0")));
                                         let mut body: Vec<Value> = Vec::new();
                                         body.push(assign_stmt(
                                             &pname,
                                             array_index_ast(&srctmp, arith_var(&idx)),
                                         ));
-                                        let ftemp = fresh_tmp(cx, "__sh2allf");
+                                        let ftemp = fresh_tmp(cx, "__sh2qf");
                                         cx.vars.borrow_mut().insert(ftemp.clone(), Ty::Bool);
                                         let fval = bool_value(&c.body, cx, &mut body);
                                         body.push(assign_stmt(&ftemp, fval));
+                                        // any body-local temp the predicate
+                                        // asked for belongs to the body
+                                        body.extend(std::mem::take(&mut *cx.hoist.borrow_mut()));
+                                        // the answer that keeps the loop
+                                        // going: all wants true, any
+                                        // wants false
+                                        let keep = if want_all { "true" } else { "false" };
+                                        let breaker = if want_all {
+                                            format!("${ftemp} != \"true\"")
+                                        } else {
+                                            format!("${ftemp} = \"true\"")
+                                        };
                                         body.push(json!({
-                                            "cond": test_call(&format!("${ftemp} != \"true\"")),
-                                            "then": [assign_stmt(&restmp, str_lit("false"))],
+                                            "cond": test_call(&breaker),
+                                            "then": [assign_stmt(&restmp, str_lit(if want_all { "false" } else { "true" }))],
                                             "elsifs": [],
                                             "else": [],
                                             "type": "If"
@@ -12881,8 +12911,10 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                                             arith_bin("+", arith_var(&idx), arith_num(1)),
                                         ));
                                         let cond_str = format!(
-                                            "${idx} -lt ${lenv} -a ${restmp} = \"true\""
+                                            "${idx} -lt ${lenv} -a ${restmp} = \"{keep}\""
                                         );
+                                        *cx.hoist.borrow_mut() = outer;
+                                        cx.hoist.borrow_mut().extend(setup);
                                         cx.hoist.borrow_mut().push(json!({
                                             "type": "While",
                                             "cond": test_call(&cond_str),
