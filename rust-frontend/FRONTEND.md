@@ -4091,6 +4091,17 @@ literal receivers).
 
 - **Gate: 133/151 match, 0 FAIL, 18 SKIP.**
 
+## v0.75 — the rest of the ASCII class predicates
+
+`is_ascii_uppercase` / `is_ascii_lowercase` / `is_ascii_hexdigit` /
+`is_ascii_whitespace` join the family: each is membership in its ASCII
+class on a one-char receiver (the same `strContains` op). Whitespace is
+Rust's exact set (space, tab, newline, form feed, carriage return) and
+deliberately NOT the vertical tab. Pinned by t150 over a mixed char
+loop plus literal receivers.
+
+- **Gate: 134/152 match, 0 FAIL, 18 SKIP.**
+
 ## Gate
 
 `make test` = refusal pins + ingress acceptance (`otranspilerl-cli -

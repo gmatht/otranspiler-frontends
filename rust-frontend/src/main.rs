@@ -4558,7 +4558,10 @@ fn infer_ty(e: &syn::Expr, cx: &Cx) -> Ty {
                 // value lowering's Str arm fires on the resulting Str.
                 "to_string" if matches!(rty, Ty::Str | Ty::Unknown) => Ty::Str,
                 "to_string" if matches!(rty, Ty::Int) => Ty::Str,
-                "is_ascii_alphanumeric" | "is_ascii_alphabetic" | "is_ascii_digit" if matches!(rty, Ty::Str | Ty::Unknown) => Ty::Bool,
+                "is_ascii_alphanumeric" | "is_ascii_alphabetic" | "is_ascii_digit"
+                    | "is_ascii_uppercase" | "is_ascii_lowercase" | "is_ascii_hexdigit"
+                    | "is_ascii_whitespace"
+                    if matches!(rty, Ty::Str | Ty::Unknown) => Ty::Bool,
                 "chars" if matches!(rty, Ty::Str) => Ty::Arr(Some(Box::new(Ty::Str)), None),
                 "len" if matches!(rty, Ty::Str | Ty::Unknown) => Ty::Int,
                 "len_utf8" if matches!(rty, Ty::Str) => Ty::Int,
@@ -12752,6 +12755,32 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                             "func": "strContains", "purity": "PureCpu", "type": "Call"
                         });
                     }
+                    "is_ascii_uppercase" if m.args.is_empty() => {
+                        return json!({
+                            "args": [str_lit("ABCDEFGHIJKLMNOPQRSTUVWXYZ"), value_expr(&m.receiver, cx)],
+                            "func": "strContains", "purity": "PureCpu", "type": "Call"
+                        });
+                    }
+                    "is_ascii_lowercase" if m.args.is_empty() => {
+                        return json!({
+                            "args": [str_lit("abcdefghijklmnopqrstuvwxyz"), value_expr(&m.receiver, cx)],
+                            "func": "strContains", "purity": "PureCpu", "type": "Call"
+                        });
+                    }
+                    "is_ascii_hexdigit" if m.args.is_empty() => {
+                        return json!({
+                            "args": [str_lit("0123456789abcdefABCDEF"), value_expr(&m.receiver, cx)],
+                            "func": "strContains", "purity": "PureCpu", "type": "Call"
+                        });
+                    }
+                    // char::is_ascii_whitespace is space, \t, \n, \x0c, \r (NOT \x0b)
+
+                    "is_ascii_whitespace" if m.args.is_empty() => {
+                        return json!({
+                            "args": [str_lit(" \t\n\u{0c}\r"), value_expr(&m.receiver, cx)],
+                            "func": "strContains", "purity": "PureCpu", "type": "Call"
+                        });
+                    }
                     _ => {}
                 }
             }
@@ -12779,6 +12808,30 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                                 str_lit("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"),
                                 value_expr(&m.receiver, cx),
                             ],
+                            "func": "strContains", "purity": "PureCpu", "type": "Call"
+                        });
+                    }
+                    "is_ascii_uppercase" => {
+                        return json!({
+                            "args": [str_lit("ABCDEFGHIJKLMNOPQRSTUVWXYZ"), value_expr(&m.receiver, cx)],
+                            "func": "strContains", "purity": "PureCpu", "type": "Call"
+                        });
+                    }
+                    "is_ascii_lowercase" => {
+                        return json!({
+                            "args": [str_lit("abcdefghijklmnopqrstuvwxyz"), value_expr(&m.receiver, cx)],
+                            "func": "strContains", "purity": "PureCpu", "type": "Call"
+                        });
+                    }
+                    "is_ascii_hexdigit" => {
+                        return json!({
+                            "args": [str_lit("0123456789abcdefABCDEF"), value_expr(&m.receiver, cx)],
+                            "func": "strContains", "purity": "PureCpu", "type": "Call"
+                        });
+                    }
+                    "is_ascii_whitespace" => {
+                        return json!({
+                            "args": [str_lit(" \t\n\u{0c}\r"), value_expr(&m.receiver, cx)],
                             "func": "strContains", "purity": "PureCpu", "type": "Call"
                         });
                     }
