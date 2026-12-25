@@ -11,9 +11,9 @@ package clib
 // Emit shapes mirror the py-sh-go frontend so the estree runner executes
 // them identically. Unsupported constructs fail loud (refuse > guess).
 import (
-	"math"
 	"encoding/json"
 	"fmt"
+	"math"
 	"regexp"
 	"sort"
 	"strconv"
@@ -41,7 +41,6 @@ func isBreakStmt(m map[string]any) bool {
 	return false
 }
 
-
 // addrTaken — names whose address is taken (&x): their storage must live
 // in the sh2 store (the emitter would otherwise lift them to native JS
 // bindings, and the mem.* seam reads/writes the store — divergence).
@@ -61,6 +60,13 @@ var arrayVars = map[string]bool{}
 // printf("%p", p)) refuse via the unsupported marker.
 var scalarAliases = map[string]string{}
 var ptrTargets = map[string]ptrTarget{}
+
+// Integer variables that hold a pointer address (via `(long)&x` /
+// `(uintptr_t)malloc(...)`): casting the integer back to a pointer
+// recovers the original probe.
+var intPtrScalar = map[string]string{}
+var intPtrTargets = map[string]ptrTarget{}
+var intPtrHeaps = map[string]heapPtr{}
 
 type ptrTarget struct {
 	arr  string
@@ -84,6 +90,8 @@ type heapPtr struct {
 	// the compile-time off (slice 2 dynamic pointer arithmetic — mem-slice2)
 	hv string // dedicated handle var when dyn (the pointer's own position
 	// handle; the root var always holds the base `:0` allocation handle)
+	bytes bool // offset is BYTE-based (the address went through an integer variable)
+	named bool // root holds a named-storage handle (addrOf), not an arena id
 }
 
 var heapPtrs = map[string]heapPtr{}
@@ -92,6 +100,10 @@ var heapPtrs = map[string]heapPtr{}
 // type. char* is excluded (the pointer-to-string lowering owns it) and
 // array/scalar-aliased pointers are promoted out via recordPtrTarget.
 var ptrDecls = map[string]string{}
+
+// arrayElemTypes — element type name for array declarations. Byte offsets
+// on integer-held array addresses (`(long)a + 4`) scale by this type.
+var arrayElemTypes = map[string]string{}
 
 // funcPtrs — function-pointer variables: `int (*f)(int) = twice;` — the
 // variable is compile-time; a call f(args) folds through the target
@@ -137,7 +149,7 @@ func cTypeSize(t string) (int, bool) {
 		return 2, true
 	case "int", "float", "long int":
 		return 4, true
-	case "long", "double", "size_t", "long long":
+	case "long", "double", "size_t", "long long", "uintptr_t", "intptr_t", "ssize_t", "ptrdiff_t", "unsigned long", "unsigned long long":
 		return 8, true
 	}
 	return 0, false
@@ -153,6 +165,14 @@ func cTypeKind(words ...string) string {
 	for _, w := range words {
 		if w == "char" || w == "float" || w == "double" || w == "void" {
 			return ""
+		}
+	}
+	for _, w := range words {
+		if w == "uintptr_t" || w == "size_t" {
+			return "UInt64"
+		}
+		if w == "intptr_t" || w == "ssize_t" || w == "ptrdiff_t" {
+			return "Int64"
 		}
 	}
 	uns := false
@@ -183,7 +203,7 @@ func cTypeKind(words ...string) string {
 // casts and `sizeof(TYPE)` in expression position).
 func isTypeKw(w string) bool {
 	switch w {
-	case "int", "char", "long", "unsigned", "signed", "short", "double", "float", "void":
+	case "int", "char", "long", "unsigned", "signed", "short", "double", "float", "void", "uintptr_t", "intptr_t", "size_t", "ssize_t", "ptrdiff_t":
 		return true
 	}
 	return false
@@ -356,6 +376,7 @@ func heapAssignRHS(name string, e *expr, declElem string) (hp heapPtr, isRoot, o
 	if e == nil {
 		return heapPtr{}, false, false
 	}
+	e = unwrapPtrCast(e)
 	if e.kind == "call" && (e.name == "malloc" || e.name == "calloc") {
 		return heapPtr{root: name, elem: declElem, off: 0}, true, true
 	}
@@ -385,6 +406,11 @@ func heapRefs(e *expr) bool {
 	if e == nil {
 		return false
 	}
+	if e.kind == "addr" {
+		if _, ok := lvalueHandleExpr(e); ok {
+			return true
+		}
+	}
 	switch e.kind {
 	case "id":
 		_, ok := heapPtrs[e.name]
@@ -412,7 +438,7 @@ func heapExprHasDyn(e *expr) bool {
 	}
 	switch e.kind {
 	case "id":
-		if hp, ok := heapPtrs[e.name]; ok && hp.dyn {
+		if hp, ok := heapPtrs[e.name]; ok && (hp.dyn || hp.named) {
 			return true
 		}
 	case "bin":
@@ -443,6 +469,20 @@ func heapPos(e *expr) (any, bool) {
 				return call("getVar", []any{st(hp.hv)}), true
 			}
 			return call("memAdvance", []any{call("getVar", []any{st(hp.root)}), st(strconv.Itoa(hp.off))}), true
+		}
+		if t, ok := scalarAliases[e.name]; ok {
+			return call("addrOf", []any{st(t)}), true
+		}
+		if t, ok := ptrTargets[e.name]; ok {
+			return call("addrOf", []any{st(t.arr), st(strconv.Itoa(t.base))}), true
+		}
+		if arrayVars[e.name] {
+			return call("addrOf", []any{st(e.name)}), true
+		}
+		return nil, false
+	case "addr", "member", "index":
+		if h, ok := lvalueHandleExpr(e); ok {
+			return h, true
 		}
 		return nil, false
 	case "bin":
@@ -493,6 +533,16 @@ func heapCompareCall(e *expr) (map[string]any, bool) {
 					return testCall("-n $" + nm), true
 				}
 				return testCall("-z $" + nm), true
+			}
+			if hp, ok := heapPtrs[nm]; ok {
+				v := hp.root
+				if hp.dyn {
+					v = hp.hv
+				}
+				if e.op == "!=" {
+					return testCall("-n $" + v), true
+				}
+				return testCall("-z $" + v), true
 			}
 		}
 	}
@@ -579,11 +629,9 @@ func ptrNeedsDyn(name string, rest []tok) bool {
 			case "<", ">", "<=", ">=", "==", "!=", "++", "--", "+=", "-=":
 				return true
 			case "=":
-				// p = p (self-reassign) — the position must advance at
-				// runtime (the compile-time off cannot change per loop)
-				if i+2 < len(rest) && rest[i+2].kind == "id" && rest[i+2].text == name {
-					return true
-				}
+				// any reassignment (branch retarget, copy, self-advance) must
+				// use the runtime handle variable
+				return true
 			}
 		}
 	}
@@ -656,10 +704,330 @@ func foldIndex(e *expr) (int, bool) {
 // recordPtrTarget — for a pointer variable `name` initialized with expr e:
 // array target -> ptrTargets; scalar &x -> scalarAliases; pointer copy
 // (p = q) -> chase the existing alias. Returns true if recorded (emit nothing).
+// unwrapPtrCast — strip pointer cast wrappers `(T *)e`.
+func unwrapPtrCast(e *expr) *expr {
+	for e != nil && e.kind == "cast" && e.ptr > 0 {
+		e = e.l
+	}
+	return e
+}
+
+// ptrRes — a pointer value with statically known provenance.
+type ptrRes struct {
+	kind   string // scalar / arr / heap
+	scalar string
+	arr    ptrTarget
+	hp     heapPtr
+}
+
+// resolvePtrExpr — recover pointer provenance through casts, integer
+// round-trips (`(long)&x` then `(int*)a`), pointer copies and constant
+// pointer arithmetic.
+func resolvePtrExpr(e *expr) (ptrRes, bool) {
+	if e == nil {
+		return ptrRes{}, false
+	}
+	if e.kind == "cast" {
+		return resolvePtrExpr(e.l)
+	}
+	switch e.kind {
+	case "id":
+		if t, ok := scalarAliases[e.name]; ok {
+			return ptrRes{kind: "scalar", scalar: t}, true
+		}
+		if t, ok := ptrTargets[e.name]; ok {
+			return ptrRes{kind: "arr", arr: t}, true
+		}
+		if hp, ok := heapPtrs[e.name]; ok {
+			return ptrRes{kind: "heap", hp: hp}, true
+		}
+		if t, ok := intPtrScalar[e.name]; ok {
+			return ptrRes{kind: "scalar", scalar: t}, true
+		}
+		if t, ok := intPtrTargets[e.name]; ok {
+			return ptrRes{kind: "arr", arr: t}, true
+		}
+		if hp, ok := intPtrHeaps[e.name]; ok {
+			return ptrRes{kind: "heap", hp: hp}, true
+		}
+		if arrayVars[e.name] {
+			return ptrRes{kind: "arr", arr: ptrTarget{arr: e.name}}, true
+		}
+	case "addr":
+		if e.l != nil && e.l.kind == "id" && !arrayVars[e.l.name] {
+			return ptrRes{kind: "scalar", scalar: e.l.name}, true
+		}
+		if t, ok := ptrTargetFromExpr(e); ok {
+			return ptrRes{kind: "arr", arr: t}, true
+		}
+	case "bin":
+		if e.op == "+" || e.op == "-" {
+			// Integer-held address arithmetic (`(long)a + 4`,
+			// `(long)a + sizeof(int)`, `addr + k`) is in BYTE units;
+			// pointer arithmetic (`a + k`) is in element units.
+			if isIntCastOrVar(e.l) || (e.op == "+" && isIntCastOrVar(e.r)) {
+				if r, ok := intPtrSource(e); ok {
+					return r, true
+				}
+				return ptrRes{}, false
+			}
+			if r, ok := resolvePtrExpr(e.l); ok {
+				if k, ok2 := foldIndex(e.r); ok2 {
+					if e.op == "-" {
+						k = -k
+					}
+					if r.kind == "heap" && !r.hp.dyn {
+						r.hp.off += k
+						return r, true
+					}
+					if r.kind == "arr" {
+						r.arr.base += k
+						return r, true
+					}
+				}
+			}
+		}
+	}
+	return ptrRes{}, false
+}
+
+// isIntCastOrVar — is e an integer cast (`(long)x`) or an integer variable
+// that holds a pointer address? Such arithmetic is byte-scaled.
+func isIntCastOrVar(e *expr) bool {
+	if e == nil {
+		return false
+	}
+	if e.kind == "cast" && e.ptr == 0 {
+		return true
+	}
+	if e.kind == "id" {
+		return isIntPtrVar(e.name)
+	}
+	return false
+}
+
+func isIntPtrVar(name string) bool {
+	if _, ok := intPtrScalar[name]; ok {
+		return true
+	}
+	if _, ok := intPtrTargets[name]; ok {
+		return true
+	}
+	if _, ok := intPtrHeaps[name]; ok {
+		return true
+	}
+	return false
+}
+
+// foldByteOffset — fold a constant integer byte offset: a literal or a
+// constant expression such as `sizeof(int)`.
+func foldByteOffset(e *expr) (int, bool) {
+	if k, ok := foldIndex(e); ok {
+		return k, true
+	}
+	if s, ok := foldConst(e, nil); ok {
+		if n, err := strconv.Atoi(s); err == nil {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+// offsetPtrResBytes — add a BYTE offset to pointer provenance. Heap
+// offsets become byte-based; array offsets convert back to element
+// indexes (a non-multiple of the element size is not representable).
+func offsetPtrResBytes(res ptrRes, k int) (ptrRes, bool) {
+	switch res.kind {
+	case "heap":
+		if res.hp.dyn {
+			return ptrRes{}, false
+		}
+		if !res.hp.bytes {
+			es := heapElemSize(res.hp.elem)
+			if es <= 0 {
+				es = 1
+			}
+			res.hp.off *= es
+			res.hp.bytes = true
+		}
+		res.hp.off += k
+		return res, true
+	case "arr":
+		es := arrayElemSize(res.arr.arr)
+		if es <= 0 {
+			es = 1
+		}
+		if k%es != 0 {
+			return ptrRes{}, false
+		}
+		res.arr.base += k / es
+		return res, true
+	case "scalar":
+		if k == 0 {
+			return res, true
+		}
+	}
+	return ptrRes{}, false
+}
+
+// intPtrSource — resolve a scalar RHS that carries pointer provenance
+// through an integer variable (`(long)&x`, `a` where a = (long)&x) and
+// byte-offset arithmetic on it (`(long)a + 4`, `+ sizeof(int)`).
+func intPtrSource(e *expr) (ptrRes, bool) {
+	if e == nil {
+		return ptrRes{}, false
+	}
+	if e.kind == "cast" && e.ptr == 0 {
+		return resolvePtrExpr(e.l)
+	}
+	if e.kind == "bin" && (e.op == "+" || e.op == "-") {
+		if k, ok := foldByteOffset(e.r); ok {
+			if res, ok2 := intPtrSource(e.l); ok2 {
+				if e.op == "-" {
+					k = -k
+				}
+				if out, ok3 := offsetPtrResBytes(res, k); ok3 {
+					return out, true
+				}
+			}
+		}
+		if e.op == "+" {
+			if k, ok := foldByteOffset(e.l); ok {
+				if res, ok2 := intPtrSource(e.r); ok2 {
+					if out, ok3 := offsetPtrResBytes(res, k); ok3 {
+						return out, true
+					}
+				}
+			}
+		}
+	}
+	if e.kind == "id" {
+		if t, ok := intPtrScalar[e.name]; ok {
+			return ptrRes{kind: "scalar", scalar: t}, true
+		}
+		if t, ok := intPtrTargets[e.name]; ok {
+			return ptrRes{kind: "arr", arr: t}, true
+		}
+		if hp, ok := intPtrHeaps[e.name]; ok {
+			return ptrRes{kind: "heap", hp: hp}, true
+		}
+	}
+	return ptrRes{}, false
+}
+
+// heapAllocExpr — the malloc/calloc call inside an integer cast, if any,
+// plus a constant byte offset applied to the returned address.
+func heapAllocExpr(e *expr) (*expr, int, bool) {
+	if e == nil {
+		return nil, 0, false
+	}
+	if e.kind == "bin" && (e.op == "+" || e.op == "-") {
+		if k, ok := foldByteOffset(e.r); ok {
+			if alloc, off, ok2 := heapAllocExpr(e.l); ok2 {
+				if e.op == "-" {
+					k = -k
+				}
+				return alloc, off + k, true
+			}
+		}
+		if e.op == "+" {
+			if k, ok := foldByteOffset(e.l); ok {
+				if alloc, off, ok2 := heapAllocExpr(e.r); ok2 {
+					return alloc, off + k, true
+				}
+			}
+		}
+		return nil, 0, false
+	}
+	if e.kind == "cast" && e.ptr == 0 {
+		return heapAllocExpr(e.l)
+	}
+	if e.kind == "call" && (e.name == "malloc" || e.name == "calloc") {
+		return e, 0, true
+	}
+	return nil, 0, false
+}
+
+func recordIntPtrAlias(name string, res ptrRes) {
+	switch res.kind {
+	case "scalar":
+		intPtrScalar[name] = res.scalar
+	case "arr":
+		intPtrTargets[name] = res.arr
+	case "heap":
+		hp := res.hp
+		if !hp.bytes {
+			hp.off *= heapElemSize(hp.elem)
+			hp.bytes = true
+		}
+		intPtrHeaps[name] = hp
+	}
+}
+
+// arrayElemSize — ABI element size for an array declaration.
+func arrayElemSize(name string) int {
+	if e, ok := arrayElemTypes[name]; ok && e != "" {
+		return heapElemSize(e)
+	}
+	if k := varTypes[name]; k != "" {
+		switch k {
+		case "Int32", "UInt32":
+			return 4
+		case "Int64", "UInt64":
+			return 8
+		}
+	}
+	return 1
+}
+
+// heapElemSize — ABI element size for a heap pointer's C element type.
+func heapElemSize(elem string) int {
+	switch elem {
+	case "", "char", "signed char", "unsigned char":
+		return 1
+	case "short":
+		return 2
+	case "int", "unsigned int", "float":
+		return 4
+	case "long", "long long", "unsigned long", "unsigned long long", "double", "ptr":
+		return 8
+	}
+	if sz, ok := cTypeSize(elem); ok {
+		return sz
+	}
+	return 4
+}
+
+// materializeHeapPtr — fix the element type/offset units when a byte-based
+// integer address becomes a typed pointer.
+func materializeHeapPtr(hp heapPtr, elem string) heapPtr {
+	if hp.elem == "" {
+		hp.elem = elem
+	}
+	if hp.bytes {
+		if es := heapElemSize(elem); es > 0 {
+			hp.off /= es
+		}
+		hp.bytes = false
+	}
+	return hp
+}
+
 func recordPtrTarget(name string, e *expr) bool {
 	if e == nil {
 		return false
 	}
+	if res, ok := resolvePtrExpr(e); ok {
+		switch res.kind {
+		case "scalar":
+			scalarAliases[name] = res.scalar
+			return true
+		case "arr":
+			ptrTargets[name] = res.arr
+			return true
+		}
+	}
+	e = unwrapPtrCast(e)
 	if t, ok := ptrTargetFromExpr(e); ok {
 		ptrTargets[name] = t
 		return true
@@ -1045,7 +1413,19 @@ func userExprA1(e *expr, params []string) any {
 		// itself (params are prologue-materialized, so this stays
 		// current across reassignments)
 		return call("memLoad", []any{call("getVar", []any{st(e.name)}), st(strconv.Itoa(e.off)), st("char")})
-	case "deref", "addr":
+	case "deref":
+		// A deref of a pointer param reads through the parameter's current
+		// runtime handle (the prologue binds the name to the passed handle,
+		// and pointer advances update that binding).
+		if e.l != nil && e.l.kind == "id" {
+			for _, pn := range params {
+				if pn == e.l.name {
+					return call("memLoad", []any{call("getVar", []any{st(e.l.name)}), st("0"), st("int")})
+				}
+			}
+		}
+		return valueNode(e)
+	case "addr":
 		return valueNode(e)
 	}
 	return st("")
@@ -1275,17 +1655,11 @@ func userStmtsA1(stmts []*uStmt, params []string, ptrs map[string]string) []any 
 			if !isPtr {
 				continue
 			}
-			// the pointer PARAM's handle is the positional it was passed as
-			// ($N — the out-param transform classifies memStore targets by
-			// the positional; the leading `Assign name = getVar(N)` binding
-			// is identity, so the positional IS the handle either way)
-			pos := "1"
-			for i, pn := range params {
-				if pn == s.name {
-					pos = strconv.Itoa(i + 1)
-					break
-				}
-			}
+			// `*p = v` — memStore through the parameter's current runtime
+			// handle. The prologue binds the pointer name to the positional
+			// handle, and pointer advances update that binding; using the
+			// local name keeps the store on the current position.
+			handle := call("getVar", []any{st(s.name)})
 			// `*p = v` — memStore through the handle (writes the shell
 			// var / array element the pointer points at)
 			var rhs any
@@ -1308,7 +1682,7 @@ func userStmtsA1(stmts []*uStmt, params []string, ptrs map[string]string) []any 
 				out = append(out, map[string]any{
 					"type":    "Assign",
 					"targets": []any{map[string]any{"var": tmp, "indices": []any{}, "sigil": nil}},
-					"expr":    call("memLoad", []any{call("getVar", []any{st(pos)}), st("0"), st(elem)}),
+					"expr":    call("memLoad", []any{handle, st("0"), st(elem)}),
 				})
 				rhs = map[string]any{
 					"type": "Arith",
@@ -1323,7 +1697,7 @@ func userStmtsA1(stmts []*uStmt, params []string, ptrs map[string]string) []any 
 			out = append(out, map[string]any{
 				"type": "Expr",
 				"expr": call("memStore", []any{
-					call("getVar", []any{st(pos)}),
+					handle,
 					st("0"), st(elem), rhs,
 				}),
 			})
@@ -1418,8 +1792,8 @@ func userStmtsA1(stmts []*uStmt, params []string, ptrs map[string]string) []any 
 				})
 				val = map[string]any{"type": "Arith", "ast": map[string]any{
 					"type": "Bin", "op": arithOp,
-					"lhs":  map[string]any{"type": "Var", "name": tmp},
-					"rhs":  val,
+					"lhs": map[string]any{"type": "Var", "name": tmp},
+					"rhs": val,
 				}}
 			}
 			out = append(out, map[string]any{
@@ -1448,8 +1822,8 @@ func userStmtsA1(stmts []*uStmt, params []string, ptrs map[string]string) []any 
 				})
 				val = map[string]any{"type": "Arith", "ast": map[string]any{
 					"type": "Bin", "op": arithOp,
-					"lhs":  map[string]any{"type": "Var", "name": tmp},
-					"rhs":  val,
+					"lhs": map[string]any{"type": "Var", "name": tmp},
+					"rhs": val,
 				}}
 			}
 			out = append(out, map[string]any{
@@ -1577,20 +1951,20 @@ var userFuncs = map[string]*userFunc{}
 // uStmt — a user-function body statement (the mini-AST the literal-arg
 // fold interprets; see foldUserBody).
 type uStmt struct {
-	kind    string // assign | while | if | ret | skip | exec | derefstore | ptrinc | seq | for | idxassign | fpcall
-	name    string // assign target / deref pointer / ptrinc var
-	op      string // "=" | "+=" | "-="  (ptrinc: "++" | "--")
-	e       *expr  // assign rhs / while cond / return expr / deref rhs / for cond
-	idx     *expr  // idxassign: the subscript expression
-	smoff   int    // smstore: layout byte offset (baked at parse)
-	smetype string // smstore: member elem type (baked at parse)
-	cargs   []*expr // call: statement-level call argument exprs
-	body    []*uStmt // while body / if then-arm / for body / seq items
+	kind     string   // assign | while | if | ret | skip | exec | derefstore | ptrinc | seq | for | idxassign | fpcall
+	name     string   // assign target / deref pointer / ptrinc var
+	op       string   // "=" | "+=" | "-="  (ptrinc: "++" | "--")
+	e        *expr    // assign rhs / while cond / return expr / deref rhs / for cond
+	idx      *expr    // idxassign: the subscript expression
+	smoff    int      // smstore: layout byte offset (baked at parse)
+	smetype  string   // smstore: member elem type (baked at parse)
+	cargs    []*expr  // call: statement-level call argument exprs
+	body     []*uStmt // while body / if then-arm / for body / seq items
 	elseBody []*uStmt // if else-arm
-	init    *uStmt   // for: the loop initializer (an assign)
-	step    *uStmt   // for: the loop step (an assign)
-	a1      any  // a raw A1 statement (exec-carrier kind)
-	ptrPost bool // derefstore: `*p++ = v` — advance the pointer after the store
+	init     *uStmt   // for: the loop initializer (an assign)
+	step     *uStmt   // for: the loop step (an assign)
+	a1       any      // a raw A1 statement (exec-carrier kind)
+	ptrPost  bool     // derefstore: `*p++ = v` — advance the pointer after the store
 }
 
 // evUExpr — evaluate a body expression with the va_arg stack (a
@@ -2454,18 +2828,20 @@ func (p *parser) expectOp(s string) error {
 
 // expr: or -> and -> cmp -> add -> mul -> unary -> primary
 type expr struct {
-	kind string // num id bin addr deref str index call
-	num  string
-	name string
-	op   string
-	l, r *expr
-	args []*expr // call: the argument expressions
-	mem  string  // smember: the member name
-	off  int     // smember: layout byte offset
-	etype string // smember: member elem type for memLoad/memStore
+	kind  string // num id bin addr deref str index call
+	num   string
+	name  string
+	op    string
+	l, r  *expr
+	args  []*expr // call: the argument expressions
+	mem   string  // smember: the member name
+	off   int     // smember: layout byte offset
+	etype string  // smember: member elem type for memLoad/memStore
 	// ctype — the resolved C type kind ("Int32"/"Int64"/"UInt32"/"UInt64")
 	// for cast/sizeof expression nodes (empty = widthless/unknown).
 	ctype string
+	// ptr — number of pointer stars in a cast type (`(int *)` = 1)
+	ptr int
 }
 
 func (p *parser) expr() (*expr, error) { return p.ternaryExpr() }
@@ -2884,13 +3260,18 @@ func (p *parser) primary() (*expr, error) {
 				save := p.p
 				p.next() // (
 				_, ck := p.scanTypeSpec()
+				ptr := 0
+				for p.isOp("*") {
+					p.next()
+					ptr++
+				}
 				if p.isOp(")") {
 					p.next() // )
 					e, err := p.unaryExpr()
 					if err != nil {
 						return nil, err
 					}
-					return &expr{kind: "cast", ctype: ck, l: e}, nil
+					return &expr{kind: "cast", ctype: ck, ptr: ptr, l: e}, nil
 				}
 				p.p = save // not a cast (e.g. `(x)` paren expr) — rewind
 			}
@@ -2968,6 +3349,9 @@ func exprType(e *expr) string {
 	case "id":
 		return varTypes[e.name]
 	case "cast":
+		if e.ptr > 0 {
+			return ""
+		}
 		return e.ctype
 	case "sizeof":
 		return "Int64" // size_t on the x86-64 target (8 bytes)
@@ -3097,7 +3481,15 @@ func arithNodeInner(e *expr) any {
 			return map[string]any{"type": "Sizeof", "ty": map[string]any{"kind": e.ctype}}
 		}
 		refuse("sizeof of a non-typed operand is not in the subset")
-	case "index", "deref", "addr":
+	case "deref":
+		if res, ok := resolvePtrExpr(e.l); ok && res.kind == "scalar" {
+			return map[string]any{"type": "Var", "name": res.scalar}
+		}
+		if t, ok := derefFold(e); ok {
+			return map[string]any{"type": "Var", "name": t}
+		}
+		refuse("array/pointer read in an arithmetic context (lower it to a temp: int v = p[i])")
+	case "index", "addr":
 		// an array element / pointer deref inside arithmetic — the A1
 		// Arith grammar has no Call node, so a runtime array read cannot
 		// be modeled. Refuse (refuse > guess — silently folding to 0
@@ -3123,6 +3515,9 @@ func derefFold(e *expr) (string, bool) {
 	if e == nil {
 		return "", false
 	}
+	if res, ok := resolvePtrExpr(e); ok && res.kind == "scalar" {
+		return res.scalar, true
+	}
 	switch e.kind {
 	case "id":
 		t, ok := scalarAliases[e.name]
@@ -3137,6 +3532,94 @@ func derefFold(e *expr) (string, bool) {
 	return "", false
 }
 
+// lvalueHandleExpr — A1 handle expression for a runtime named-storage
+// lvalue: &x, &p.y, &a[i], or an array name decaying to &a[0].
+func lvalueHandleExpr(e *expr) (any, bool) {
+	if e == nil {
+		return nil, false
+	}
+	e = unwrapPtrCast(e)
+	switch e.kind {
+	case "addr":
+		if e.l == nil {
+			return nil, false
+		}
+		switch e.l.kind {
+		case "id":
+			return call("addrOf", []any{st(e.l.name)}), true
+		case "member":
+			return call("addrOf", []any{st(e.l.name)}), true
+		case "index":
+			if e.l.l != nil && e.l.l.kind == "id" {
+				var off any
+				if k, ok := foldIndex(e.l.r); ok {
+					off = st(strconv.Itoa(k))
+				} else {
+					off = valueNode(e.l.r)
+				}
+				return call("addrOf", []any{st(e.l.l.name), off}), true
+			}
+		}
+	case "id":
+		if arrayVars[e.name] {
+			return call("addrOf", []any{st(e.name)}), true
+		}
+	}
+	return nil, false
+}
+
+// namedRuntimeInit — should a pointer initializer use the runtime named
+// handle model, and what handle value does it store? Complex lvalues
+// (&a[i], &p.y) always; scalar/array decays when the pointer later changes
+// position (dyn); copies from another named runtime pointer always.
+func namedRuntimeInit(e *expr, dyn bool) (any, bool) {
+	if e == nil {
+		return nil, false
+	}
+	ue := unwrapPtrCast(e)
+	if ue.kind == "addr" && ue.l != nil {
+		switch ue.l.kind {
+		case "id":
+			if !dyn && !arrayVars[ue.l.name] {
+				return nil, false
+			}
+			return call("addrOf", []any{st(ue.l.name)}), true
+		case "member":
+			return call("addrOf", []any{st(ue.l.name)}), true
+		case "index":
+			if ue.l.l != nil && ue.l.l.kind == "id" {
+				var off any
+				if k, ok := foldIndex(ue.l.r); ok {
+					off = st(strconv.Itoa(k))
+				} else {
+					off = valueNode(ue.l.r)
+				}
+				return call("addrOf", []any{st(ue.l.l.name), off}), true
+			}
+		}
+	}
+	if ue.kind == "id" {
+		if arrayVars[ue.name] {
+			if dyn {
+				return call("addrOf", []any{st(ue.name)}), true
+			}
+			return nil, false
+		}
+		if hp, ok := heapPtrs[ue.name]; ok && hp.named {
+			return valueNode(ue), true
+		}
+		if dyn {
+			if t, ok := scalarAliases[ue.name]; ok {
+				return call("addrOf", []any{st(t)}), true
+			}
+			if t, ok := ptrTargets[ue.name]; ok {
+				return call("addrOf", []any{st(t.arr), st(strconv.Itoa(t.base))}), true
+			}
+		}
+	}
+	return nil, false
+}
+
 func valueNode(e *expr) any {
 	switch e.kind {
 	case "num":
@@ -3144,11 +3627,32 @@ func valueNode(e *expr) any {
 	case "str":
 		return st(e.num)
 	case "id":
-		if _, ok := scalarAliases[e.name]; ok {
-			return call("unsupported", []any{st("raw pointer value use of " + e.name)})
+		// A pointer variable passed by name carries the runtime handle of
+		// its target. Static scalar aliases (`int *p = &x`) resolve to the
+		// runtime addrOf handle; heap pointers use their stored handle.
+		if t, ok := scalarAliases[e.name]; ok {
+			return call("addrOf", []any{st(t)})
 		}
-		if _, ok := heapPtrs[e.name]; ok {
-			refuse("raw pointer value use of " + e.name)
+		if t, ok := intPtrScalar[e.name]; ok {
+			return call("addrOf", []any{st(t)})
+		}
+		if hp, ok := heapPtrs[e.name]; ok {
+			if hp.dyn {
+				return call("getVar", []any{st(hp.hv)})
+			}
+			if hp.off == 0 {
+				return call("getVar", []any{st(hp.root)})
+			}
+			return call("memAdvance", []any{call("getVar", []any{st(hp.root)}), st(strconv.Itoa(hp.off))})
+		}
+		if hp, ok := intPtrHeaps[e.name]; ok {
+			if hp.dyn {
+				return call("getVar", []any{st(hp.hv)})
+			}
+			if hp.off == 0 {
+				return call("getVar", []any{st(hp.root)})
+			}
+			return call("memAdvance", []any{call("getVar", []any{st(hp.root)}), st(strconv.Itoa(hp.off))})
 		}
 		return call("getVar", []any{st(e.name)})
 	case "member":
@@ -3181,12 +3685,21 @@ func valueNode(e *expr) any {
 		refuse("function-pointer call to unknown " + e.name)
 		return nil
 	case "addr":
-		// &x — a handle to x's storage (allocation_id + offset; offset 0)
+		// &x / &p.y / &a[i] — a runtime handle to the lvalue's storage
+		if h, ok := lvalueHandleExpr(e); ok {
+			return h
+		}
 		if e.l != nil && e.l.kind == "id" {
 			return call("addrOf", []any{st(e.l.name)})
 		}
 		return call("addrOf", []any{valueNode(e.l)})
 	case "cast":
+		if e.ptr > 0 {
+			if e.l != nil {
+				return valueNode(e.l)
+			}
+			return st("")
+		}
 		// (T)x in a value position: casts of VALUE-machinery expressions
 		// (calls, derefs, indexes, ternaries) recurse into the value
 		// lowering (`(int)strlen(s)` -> the ${#s} length read); casts of
@@ -3212,6 +3725,20 @@ func valueNode(e *expr) any {
 		}
 		refuse("sizeof of a non-typed operand is not in the subset")
 	case "deref":
+		// *p through casts / integer-rounded pointers: resolve provenance
+		if res, ok := resolvePtrExpr(e.l); ok {
+			switch res.kind {
+			case "scalar":
+				return call("getVar", []any{st(res.scalar)})
+			case "arr":
+				return call("arrayIndex", []any{st(res.arr.arr), st(strconv.Itoa(res.arr.base))})
+			case "heap":
+				if res.hp.dyn {
+					return call("memLoad", []any{call("getVar", []any{st(res.hp.hv)}), st("0"), st(res.hp.elem)})
+				}
+				return call("memLoad", []any{call("getVar", []any{st(res.hp.root)}), st(strconv.Itoa(res.hp.off)), st(res.hp.elem)})
+			}
+		}
 		// *p on a statically-aliased scalar — the alias folding: direct
 		// read, chasing the chain (`**pp` where pp->p->x reads x)
 		if e.l != nil && e.l.kind == "id" {
@@ -3908,7 +4435,7 @@ func (p *parser) stmt() (any, error) {
 			p.retExpr = e   // captured for user-function constant folding
 			return nil, nil // return: no stdout effect in the v1 subset
 		}
-	case p.isId("int") || p.isId("char") || p.isId("double") || p.isId("float") || p.isId("void") || p.isId("long") || p.isId("unsigned") || p.isId("signed") || p.isId("short"):
+	case p.isId("int") || p.isId("char") || p.isId("double") || p.isId("float") || p.isId("void") || p.isId("long") || p.isId("unsigned") || p.isId("signed") || p.isId("short") || p.isId("uintptr_t") || p.isId("intptr_t") || p.isId("size_t") || p.isId("ssize_t") || p.isId("ptrdiff_t"):
 		// [signed|unsigned] [long [long]] [int|char|...] [*]* NAME
 		// — the full type-specifier sequence (long long / unsigned /
 		// unsigned long long) resolves to an IrType kind; char/float/
@@ -4235,6 +4762,13 @@ func (p *parser) stmt() (any, error) {
 				return nil, err
 			}
 			arrayVars[name.text] = true
+			elem := kw
+			if isPtr {
+				elem = "ptr"
+			} else if kind != "" {
+				elem = kindToElem(kind)
+			}
+			arrayElemTypes[name.text] = elem
 			if kind != "" {
 				varTypes[name.text] = kind
 			}
@@ -4306,6 +4840,39 @@ func (p *parser) stmt() (any, error) {
 			if err := p.expectOp(";"); err != nil {
 				return nil, err
 			}
+			// non-pointer scalar initialized from a pointer value: track
+			// the provenance only (integer round-trip `long a = (long)&x`)
+			if !isPtr {
+				if alloc, off, ok := heapAllocExpr(e); ok {
+					intPtrHeaps[name.text] = heapPtr{root: name.text, elem: "", off: off, bytes: true}
+					return storeAssignStmt(name.text, valueNode(alloc)), nil
+				}
+				if res, ok := intPtrSource(e); ok {
+					recordIntPtrAlias(name.text, res)
+					return nil, nil
+				}
+			}
+			// runtime named-storage pointer: complex lvalues (&a[i], &p.y),
+			// branch/loop-retargeted pointers, and copies of named handles.
+			if isPtr && kw != "char" {
+				dyn := ptrNeedsDyn(name.text, p.ts[p.p:])
+				if val, ok := namedRuntimeInit(e, dyn); ok {
+					delete(scalarAliases, name.text)
+					delete(ptrTargets, name.text)
+					hp := heapPtr{root: name.text, elem: ptrDecls[name.text], off: 0, named: true}
+					if dyn {
+						hp.dyn = true
+						hp.hv = "___hp_" + name.text
+					}
+					heapPtrs[name.text] = hp
+					init := storeAssignStmt(name.text, val)
+					if hp.dyn {
+						hvInit := storeAssignStmt(hp.hv, call("getVar", []any{st(name.text)}))
+						return map[string]any{"body": []any{init, hvInit}, "type": "Block"}, nil
+					}
+					return init, nil
+				}
+			}
 			// static pointer target (array / scalar alias / copy): the pointer
 			// is compile-time only — emit NOTHING
 			if isPtr && recordPtrTarget(name.text, e) {
@@ -4317,6 +4884,14 @@ func (p *parser) stmt() (any, error) {
 					if isRoot {
 						// p itself holds the memAlloc handle — the store
 						// write (setVar: the mem seam reads the store)
+						if ptrNeedsDyn(name.text, p.ts[p.p:]) {
+							hp.dyn = true
+							hp.hv = "___hp_" + name.text
+							heapPtrs[name.text] = hp
+							init := storeAssignStmt(name.text, valueNode(e))
+							hvInit := storeAssignStmt(hp.hv, call("getVar", []any{st(name.text)}))
+							return map[string]any{"body": []any{init, hvInit}, "type": "Block"}, nil
+						}
 						heapPtrs[name.text] = hp
 						return storeAssignStmt(name.text, valueNode(e)), nil
 					}
@@ -4333,6 +4908,19 @@ func (p *parser) stmt() (any, error) {
 					}
 					heapPtrs[name.text] = hp
 					return nil, nil // compile-time pair only
+				}
+				if res, ok := resolvePtrExpr(e); ok && res.kind == "heap" {
+					heapPtrs[name.text] = materializeHeapPtr(res.hp, ptrDecls[name.text])
+					return nil, nil
+				}
+				// `T *p = (T *)v` where v is an integer expression with no
+				// static provenance: carry the value as the runtime handle
+				// (non-arena values read empty / store as no-op, matching
+				// the sh2 runtime arena's unknown-handle behavior)
+				if e != nil && e.kind == "cast" && e.ptr > 0 {
+					hp := heapPtr{root: name.text, elem: ptrDecls[name.text], dyn: true, hv: name.text}
+					heapPtrs[name.text] = hp
+					return storeAssignStmt(name.text, valueNode(e.l)), nil
 				}
 				refuse("unsupported pointer initializer for " + name.text)
 			}
@@ -4370,6 +4958,9 @@ func (p *parser) stmt() (any, error) {
 			if ptrNeedsDyn(name.text, p.ts[p.p:]) {
 				hp.dyn = true
 				hp.hv = "___hp_" + name.text
+				heapPtrs[name.text] = hp
+				p.next() // ;
+				return storeAssignStmt(hp.hv, st("")), nil
 			}
 			heapPtrs[name.text] = hp
 		}
@@ -5008,6 +5599,26 @@ func (p *parser) simpleAssign() (any, error) {
 		if err := p.expectOp(";"); err != nil {
 			return nil, err
 		}
+		// *p = v through a cast / integer-rounded pointer: resolve provenance
+		if res, ok := resolvePtrExpr(target); ok {
+			switch res.kind {
+			case "scalar":
+				return assignStmt(res.scalar, valueNode(e)), nil
+			case "arr":
+				return assignStmt(res.arr.arr+"["+strconv.Itoa(res.arr.base)+"]", valueNode(e)), nil
+			case "heap":
+				if res.hp.dyn {
+					return map[string]any{
+						"type": "Expr",
+						"expr": call("memStore", []any{call("getVar", []any{st(res.hp.hv)}), st("0"), st(res.hp.elem), valueNode(e)}),
+					}, nil
+				}
+				return map[string]any{
+					"type": "Expr",
+					"expr": call("memStore", []any{call("getVar", []any{st(res.hp.root)}), st(strconv.Itoa(res.hp.off)), st(res.hp.elem), valueNode(e)}),
+				}, nil
+			}
+		}
 		// *p = v on a statically-aliased scalar — the alias folding: a direct
 		// assignment to the aliased var
 		if target != nil && target.kind == "id" {
@@ -5141,6 +5752,16 @@ func (p *parser) simpleAssign() (any, error) {
 				"expr": call("memStore", []any{call("getVar", []any{st(hp.root)}), off, st(hp.elem), valueNode(e)}),
 			}, nil
 		}
+		// a[k] = v on a pointer-into-array — reduce to the baked-name array
+		if t, ok := ptrTargets[name]; ok {
+			if k, ok2 := foldIndex(idx); ok2 {
+				return assignStmt(t.arr+"["+strconv.Itoa(t.base+k)+"]", valueNode(e)), nil
+			}
+			return map[string]any{
+				"type": "Expr",
+				"expr": call("arrayStore", []any{st(t.arr), indexArith(idx, t.base), valueNode(e)}),
+			}, nil
+		}
 		// a[i] = v on a C array — the baked-name array write (the core's
 		// arr[1]=x shape; the runtime handles it — same as the ptrTarget
 		// reduction). A DYNAMIC index emits the runtime arrayStore call
@@ -5256,7 +5877,38 @@ func (p *parser) simpleAssign() (any, error) {
 		if err := p.expectOp(";"); err != nil {
 			return nil, err
 		}
-		if op == "=" && recordPtrTarget(name, e) {
+		_, runtimePtr := heapPtrs[name]
+		if op == "=" {
+			if !runtimePtr {
+				if _, isPtr := ptrDecls[name]; isPtr {
+					if res, ok := resolvePtrExpr(e); ok {
+						switch res.kind {
+						case "scalar":
+							scalarAliases[name] = res.scalar
+							return nil, nil
+						case "arr":
+							ptrTargets[name] = res.arr
+							return nil, nil
+						case "heap":
+							if !res.hp.dyn {
+								heapPtrs[name] = materializeHeapPtr(res.hp, ptrDecls[name])
+								return nil, nil
+							}
+						}
+					}
+				} else {
+					if alloc, off, ok := heapAllocExpr(e); ok {
+						intPtrHeaps[name] = heapPtr{root: name, elem: "", off: off, bytes: true}
+						return storeAssignStmt(name, valueNode(alloc)), nil
+					}
+					if res, ok := intPtrSource(e); ok {
+						recordIntPtrAlias(name, res)
+						return nil, nil
+					}
+				}
+			}
+		}
+		if op == "=" && !runtimePtr && recordPtrTarget(name, e) {
 			return nil, nil
 		}
 		if _, isPtr := ptrDecls[name]; isPtr {
@@ -5264,6 +5916,14 @@ func (p *parser) simpleAssign() (any, error) {
 				// root allocation: `p = malloc(...)` — p itself holds the
 				// memAlloc handle (the base `:0` handle; never advanced)
 				if hp, isRoot, ok := heapAssignRHS(name, e, ptrDecls[name]); ok && isRoot {
+					if ptrNeedsDyn(name, p.ts[p.p:]) {
+						hp.dyn = true
+						hp.hv = "___hp_" + name
+						heapPtrs[name] = hp
+						init := storeAssignStmt(name, valueNode(e))
+						hvInit := storeAssignStmt(hp.hv, call("getVar", []any{st(name)}))
+						return map[string]any{"body": []any{init, hvInit}, "type": "Block"}, nil
+					}
 					heapPtrs[name] = hp
 					return storeAssignStmt(name, valueNode(e)), nil
 				}
@@ -5279,6 +5939,11 @@ func (p *parser) simpleAssign() (any, error) {
 						}
 					}
 					return p.ptrAssignStmt(name, heapPtrs[name], pos), nil
+				}
+				if e != nil && e.kind == "cast" && e.ptr > 0 {
+					hp := heapPtr{root: name, elem: ptrDecls[name], dyn: true, hv: name}
+					heapPtrs[name] = hp
+					return storeAssignStmt(name, valueNode(e.l)), nil
 				}
 			} else if op == "+=" || op == "-=" {
 				// p += k / p -= k — in-place heap pointer arithmetic. A
@@ -5305,6 +5970,30 @@ func (p *parser) simpleAssign() (any, error) {
 				}
 			}
 			refuse("unsupported pointer assignment to " + name)
+		}
+		// integer-held address update: `addr += 4` / `addr += sizeof(int)`
+		// adjusts the compile-time byte offset (no handle arithmetic).
+		if (op == "+=" || op == "-=") && isIntPtrVar(name) {
+			if k, ok := foldByteOffset(e); ok {
+				if op == "-=" {
+					k = -k
+				}
+				var res ptrRes
+				var ok2 bool
+				if hp, ok3 := intPtrHeaps[name]; ok3 {
+					res, ok2 = ptrRes{kind: "heap", hp: hp}, true
+				} else if t, ok3 := intPtrTargets[name]; ok3 {
+					res, ok2 = ptrRes{kind: "arr", arr: t}, true
+				} else if t, ok3 := intPtrScalar[name]; ok3 {
+					res, ok2 = ptrRes{kind: "scalar", scalar: t}, true
+				}
+				if ok2 {
+					if nr, ok3 := offsetPtrResBytes(res, k); ok3 {
+						recordIntPtrAlias(name, nr)
+						return nil, nil
+					}
+				}
+			}
 		}
 		// calls/ternaries nested inside the arithmetic RHS are hoisted to
 		// temps (the A1 Arith AST has no Call/Cond node). A compound op's
@@ -5819,6 +6508,27 @@ func (p *parser) userStmt() (*uStmt, error) {
 			p.ts[p.p+1].kind == "op" && p.ts[p.p+1].text == "*" &&
 			p.ts[p.p+2].kind == "id" &&
 			p.ts[p.p+3].kind == "op" && p.ts[p.p+3].text == ")" &&
+			p.ts[p.p+4].kind == "op" && (p.ts[p.p+4].text == "++" || p.ts[p.p+4].text == "--") {
+			// `(*p)++` / `(*p)--` — dereference increment as a read-modify-write
+			p.next() // (
+			p.next() // *
+			nm := p.next()
+			p.next() // )
+			op := p.next().text
+			if err := p.expectOp(";"); err != nil {
+				return nil, err
+			}
+			assignOp := "+="
+			if op == "--" {
+				assignOp = "-="
+			}
+			return &uStmt{kind: "derefstore", name: nm.text, op: assignOp,
+				e: &expr{kind: "num", num: "1"}}, nil
+		}
+		if p.isOp("(") && p.p+4 < len(p.ts) &&
+			p.ts[p.p+1].kind == "op" && p.ts[p.p+1].text == "*" &&
+			p.ts[p.p+2].kind == "id" &&
+			p.ts[p.p+3].kind == "op" && p.ts[p.p+3].text == ")" &&
 			p.ts[p.p+4].kind == "op" && p.ts[p.p+4].text == "(" {
 			// `(*f)(args);` — function-pointer call statement (the
 			// qsort-comparator bridge); resolved at emission
@@ -5958,56 +6668,56 @@ func (p *parser) userStmt() (*uStmt, error) {
 					ptrPost: target.kind == "postinc" || target.kind == "postdec"}, nil
 			}
 		}
-		// any other STATEMENT (if/while/switch/... inside a user fn
-		// body) — the mini-interpreter cannot model control flow, and a
-		// silent drop would emit a function that computes the WRONG
-		case p.isId("if"):
+	// any other STATEMENT (if/while/switch/... inside a user fn
+	// body) — the mini-interpreter cannot model control flow, and a
+	// silent drop would emit a function that computes the WRONG
+	case p.isId("if"):
+		p.next()
+		if err := p.expectOp("("); err != nil {
+			return nil, err
+		}
+		c, err := p.expr()
+		if err != nil {
+			return nil, err
+		}
+		if err := p.expectOp(")"); err != nil {
+			return nil, err
+		}
+		c = p.nullTestExpr(c)
+		thenB, err := p.userStmtOrBlock()
+		if err != nil {
+			return nil, err
+		}
+		elseB := []*uStmt{}
+		if p.isId("else") {
 			p.next()
-			if err := p.expectOp("("); err != nil {
-				return nil, err
-			}
-			c, err := p.expr()
+			elseB, err = p.userStmtOrBlock()
 			if err != nil {
 				return nil, err
-			}
-			if err := p.expectOp(")"); err != nil {
-				return nil, err
-			}
-			c = p.nullTestExpr(c)
-			thenB, err := p.userStmtOrBlock()
-			if err != nil {
-				return nil, err
-			}
-			elseB := []*uStmt{}
-			if p.isId("else") {
-				p.next()
-				elseB, err = p.userStmtOrBlock()
-				if err != nil {
-					return nil, err
-				}
-			}
-			return &uStmt{kind: "if", e: c, body: thenB, elseBody: elseB}, nil
-		case p.isId("switch"):
-			stmts, serr := p.parseSwitch()
-			if serr != nil {
-				return nil, serr
-			}
-			switch len(stmts) {
-			case 0:
-				return &uStmt{kind: "skip"}, nil
-			case 1:
-				return stmts[0], nil
-			default:
-				return &uStmt{kind: "seq", body: stmts}, nil
 			}
 		}
-		// any other STATEMENT (if/while/switch/... inside a user fn
-		// body) — the mini-interpreter cannot model control flow, and a
-		// silent drop would emit a function that computes the WRONG
-		// value (003_switch_dispatch: an if/return chain vanished).
-		// Refuse loudly instead — refuse > guess.
-		return &uStmt{kind: "skip"}, nil
+		return &uStmt{kind: "if", e: c, body: thenB, elseBody: elseB}, nil
+	case p.isId("switch"):
+		stmts, serr := p.parseSwitch()
+		if serr != nil {
+			return nil, serr
+		}
+		switch len(stmts) {
+		case 0:
+			return &uStmt{kind: "skip"}, nil
+		case 1:
+			return stmts[0], nil
+		default:
+			return &uStmt{kind: "seq", body: stmts}, nil
+		}
 	}
+	// any other STATEMENT (if/while/switch/... inside a user fn
+	// body) — the mini-interpreter cannot model control flow, and a
+	// silent drop would emit a function that computes the WRONG
+	// value (003_switch_dispatch: an if/return chain vanished).
+	// Refuse loudly instead — refuse > guess.
+	return &uStmt{kind: "skip"}, nil
+}
 
 // userStmtOrBlock — one statement or a { ... } block, as uStmts.
 func (p *parser) userStmtOrBlock() ([]*uStmt, error) {
@@ -6218,11 +6928,24 @@ func printfFold(f *expr, args []*expr) (string, bool) {
 // Assign stmt: the alias writes ARE the variable, so no store is needed.
 func applyStoreRouting(stmts []any) []any {
 	folded := map[string]bool{}
+	// An address-taken target must stay in the store: runtime addrOf /
+	// memLoad / memStore handles resolve it by name, and a native Assign
+	// would be invisible to that seam. Only non-address-taken aliases can
+	// keep the folded direct-variable writes.
 	for _, v := range scalarAliases {
-		folded[v] = true
+		if !addrTaken[v] {
+			folded[v] = true
+		}
+	}
+	for _, v := range intPtrScalar {
+		if !addrTaken[v] {
+			folded[v] = true
+		}
 	}
 	for _, t := range ptrTargets {
-		folded[t.arr] = true
+		if !addrTaken[t.arr] {
+			folded[t.arr] = true
+		}
 	}
 	var walk func([]any) []any
 	walk = func(ss []any) []any {
@@ -6277,6 +7000,9 @@ func Shir(src string) (out []byte, err error) {
 	arrayVars = map[string]bool{}
 	scalarAliases = map[string]string{}
 	ptrTargets = map[string]ptrTarget{}
+	intPtrScalar = map[string]string{}
+	intPtrTargets = map[string]ptrTarget{}
+	intPtrHeaps = map[string]heapPtr{}
 	charPtrVars = map[string]bool{}
 	userFuncs = map[string]*userFunc{}
 	varTypes = map[string]string{}
