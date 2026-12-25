@@ -5757,6 +5757,8 @@ fn plain_assign(a: &syn::ExprAssign, cx: &Cx, out: &mut Vec<Value>) -> Value {
     // `a[0] = v` — an index assignment on a plain path base with a
     // constant index lowers to the name-text setVar path
     // (`setVar("a[0]", v)`), matching the read side (`getVar("a[0]")`).
+    // Assignment to an array index: `a[i] = v` (constant index only —
+    // the store's setVar takes a baked `a[i]` name).
     if let syn::Expr::Index(ix) = &*a.left {
         if let syn::Expr::Path(p) = &*ix.expr {
             if p.qself.is_none() {
@@ -5773,6 +5775,25 @@ fn plain_assign(a: &syn::ExprAssign, cx: &Cx, out: &mut Vec<Value>) -> Value {
                 }
             }
         }
+    }
+    // Assignment to a struct field: `obj.field = v` lowers to a
+    // FieldWrite expression statement (the property write itself).
+    if let syn::Expr::Field(f) = &*a.left {
+        let name = match &f.member {
+            syn::Member::Named(ident) => ident.to_string(),
+            syn::Member::Unnamed(ix) => {
+                refuse("tuple-index field write", ix.span());
+            }
+        };
+        let obj = value_expr(&f.base, cx);
+        let rhs = value_expr(&a.right, cx);
+        flush_hoist(cx, out);
+        return expr_stmt(json!({
+            "name": name,
+            "object": obj,
+            "type": "FieldWrite",
+            "value": rhs
+        }));
     }
     // `via_guard` marks a write THROUGH a lock guard: the target name is
     // the CELL, and the cell keeps its Lock type — only the wrapped
@@ -5885,6 +5906,38 @@ fn plain_assign(a: &syn::ExprAssign, cx: &Cx, out: &mut Vec<Value>) -> Value {
 }
 
 fn compound_assign(b: &syn::ExprBinary, cx: &Cx, out: &mut Vec<Value>) -> Value {
+    // Compound assignment on a non-plain target (field or index) is
+    // desugared into a plain assignment: `obj.f += e` becomes
+    // `obj.f = obj.f + e`. Plain-variable targets keep the dedicated
+    // compound path below (type-aware bitwise rules).
+    if matches!(&*b.left, syn::Expr::Field(_) | syn::Expr::Index(_)) {
+        let op = match &b.op {
+            syn::BinOp::AddAssign(_) => syn::BinOp::Add(Default::default()),
+            syn::BinOp::SubAssign(_) => syn::BinOp::Sub(Default::default()),
+            syn::BinOp::MulAssign(_) => syn::BinOp::Mul(Default::default()),
+            syn::BinOp::DivAssign(_) => syn::BinOp::Div(Default::default()),
+            syn::BinOp::RemAssign(_) => syn::BinOp::Rem(Default::default()),
+            syn::BinOp::BitOrAssign(_) => syn::BinOp::BitOr(Default::default()),
+            syn::BinOp::BitAndAssign(_) => syn::BinOp::BitAnd(Default::default()),
+            syn::BinOp::BitXorAssign(_) => syn::BinOp::BitXor(Default::default()),
+            syn::BinOp::ShlAssign(_) => syn::BinOp::Shl(Default::default()),
+            syn::BinOp::ShrAssign(_) => syn::BinOp::Shr(Default::default()),
+            _ => refuse("compound assignment operator", b.op.span()),
+        };
+        let rhs = syn::Expr::Binary(syn::ExprBinary {
+            attrs: vec![],
+            left: b.left.clone(),
+            op,
+            right: b.right.clone(),
+        });
+        let assign = syn::ExprAssign {
+            attrs: vec![],
+            left: b.left.clone(),
+            eq_token: Default::default(),
+            right: Box::new(rhs),
+        };
+        return plain_assign(&assign, cx, out);
+    }
     // same target resolution as plain_assign — including a write through
     // a lock guard (`*M.lock().unwrap() += 1`)
     let (name, via_guard): (String, bool) = match &*b.left {
@@ -14072,6 +14125,21 @@ fn arith_expr(e: &syn::Expr, cx: &Cx) -> Value {
         syn::Expr::Call(_) | syn::Expr::MethodCall(_) | syn::Expr::Index(_) => {
             let v = value_expr(e, cx);
             let tmp = fresh_tmp(cx, "__sh2a");
+            cx.hoist.borrow_mut().push(assign_stmt(&tmp, v));
+            cx.vars.borrow_mut().insert(tmp.clone(), Ty::Int);
+            arith_var(&tmp)
+        }
+        syn::Expr::Field(f) => {
+            let name = match &f.member {
+                syn::Member::Named(ident) => ident.to_string(),
+                syn::Member::Unnamed(ix) => refuse("tuple-index field read", ix.span()),
+            };
+            let v = json!({
+                "type": "FieldRead",
+                "object": value_expr(&f.base, cx),
+                "name": name,
+            });
+            let tmp = fresh_tmp(cx, "__sh2f");
             cx.hoist.borrow_mut().push(assign_stmt(&tmp, v));
             cx.vars.borrow_mut().insert(tmp.clone(), Ty::Int);
             arith_var(&tmp)
