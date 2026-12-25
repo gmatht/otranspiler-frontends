@@ -3899,7 +3899,10 @@ fn lower_local(local: &syn::Local, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) -
         }
         let parsed = parse_collect_chain(&init.expr, cx);
         if let Some((src_expr, steps)) = parsed {
-            return collect_chain_stmt(&name, src_expr, steps, cx, out);
+            return collect_chain_stmt(&name, src_expr, steps, cx, out, false);
+        }
+        if let Some((src_expr, steps)) = parse_count_chain(&init.expr, cx) {
+            return collect_chain_stmt(&name, src_expr, steps, cx, out, true);
         }
         refuse(
             "iterator chain (only SRC.iter()[.map(closure-or-fn)].collect())",
@@ -4373,6 +4376,11 @@ fn infer_ty(e: &syn::Expr, cx: &Cx) -> Ty {
                     return Ty::Arr(Some(Box::new(elem)), None);
                 }
             }
+            // `SRC.iter()...count()` — an integer count of the kept
+            // elements (filters included), not a collected array.
+            if let Some((_src, _steps)) = parse_count_chain(e, cx) {
+                return Ty::Int;
+            }
             // `CELL.with(|p| …)` — the accessor's VALUE is the body's value
             // (local_with_body already substituted the parameter with the
             // cell, so the body needs no parameter typing at all). Without
@@ -4408,7 +4416,7 @@ fn infer_ty(e: &syn::Expr, cx: &Cx) -> Ty {
                 // Option::copied / Option::cloned — element-level identity
                 // under the reference-erasure model (the value is the same
                 // bytes; a shared borrow cannot mutate through the original).
-                "copied" | "cloned" if matches!(rty, Ty::Opt(_)) => rty,
+                "copied" | "cloned" if matches!(rty, Ty::Opt(_) | Ty::Unknown) => rty,
                 // Option::map(f) — Some(f(v)) / None: the result carries
                 // the CLOSURE BODY's proven type under the Opt wrapper.
                 // This is what proves the corpus chains
@@ -4416,7 +4424,7 @@ fn infer_ty(e: &syn::Expr, cx: &Cx) -> Ty {
                 // Opt(Bool) so the unwrap_or arm below can fire (it is
                 // gated on a proven Opt receiver).
                 "map" => {
-                    if matches!(rty, Ty::Opt(_)) {
+                    if matches!(rty, Ty::Opt(_) | Ty::Unknown) {
                         if let Some(syn::Expr::Closure(c)) = m.args.first() {
                             if m.args.len() == 1 {
                                 return Ty::Opt(Box::new(infer_ty(&c.body, cx)));
@@ -4446,7 +4454,7 @@ fn infer_ty(e: &syn::Expr, cx: &Cx) -> Ty {
                 // BYTE SLICES (see Ty::Bytes): `as_bytes()` on a Str (or
                 // a view of one) yields a byte view; the std methods that
                 // operate on bytes keep the byte type.
-                "as_bytes" if matches!(rty, Ty::Str | Ty::Bytes) => Ty::Bytes,
+                "as_bytes" if matches!(rty, Ty::Str | Ty::Bytes | Ty::Unknown) => Ty::Bytes,
                 "as_slice" if matches!(rty, Ty::Bytes) => Ty::Bytes,
                 "len" if matches!(rty, Ty::Bytes) => Ty::Int,
                 "starts_with" | "ends_with" | "contains"
@@ -4481,7 +4489,7 @@ fn infer_ty(e: &syn::Expr, cx: &Cx) -> Ty {
                 // method chain was dropped (`lexer.rs`'s peek / peek_n /
                 // next / get_span). Gated on a proven ARRAY: a map/set
                 // `get` has no Ty here, and `str` has none.
-                "get" if matches!(rty, Ty::Arr(..)) => {
+                "get" | "nth" if matches!(rty, Ty::Arr(..)) => {
                     let inner = match &rty {
                         Ty::Arr(Some(t), _) => (**t).clone(),
                         _ => Ty::Unknown,
@@ -4528,6 +4536,17 @@ fn infer_ty(e: &syn::Expr, cx: &Cx) -> Ty {
                 // at the CONDITION (the hoist needs a Bool to compare
                 // against), even though the value itself lowers.
                 "any" | "all" if matches!(rty, Ty::Arr(..)) => Ty::Bool,
+                "count" if matches!(rty, Ty::Arr(..)) => Ty::Int,
+                "map" if matches!(rty, Ty::Arr(..)) => {
+                    Ty::Arr(Some(Box::new(Ty::Unknown)), None)
+                }
+                "remove" if matches!(rty, Ty::Arr(Some(_), _)) => {
+                    match rty {
+                        Ty::Arr(Some(e), _) => *e.clone(),
+                        _ => Ty::Unknown,
+                    }
+                }
+
                 // `arr.next()` / `first()` / `last()` on a proven array
                 // yield `Option<elem>` (None at end-of-iteration) under
                 // the same None≡"" convention.
@@ -4549,7 +4568,7 @@ fn infer_ty(e: &syn::Expr, cx: &Cx) -> Ty {
                 "strip_prefix" | "strip_suffix" if matches!(rty, Ty::Str | Ty::Unknown) => {
                     Ty::Opt(Box::new(Ty::Str))
                 }
-                "replace" | "into_owned" if matches!(rty, Ty::Str) => Ty::Str,
+                "replace" | "into_owned" | "repeat" if matches!(rty, Ty::Str) => Ty::Str,
                 // `x.to_string()` — Str is identity, Int renders decimal,
                 // and an unproven receiver (e.g. an `if let Some(lit)`
                 // binding whose subject type is unknown) is treated as
@@ -4880,7 +4899,7 @@ fn lower_expr_stmt(e: &syn::Expr, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) ->
                 // a BORROW LOCAL mutates its CELL (see alias_resolve):
                 // `let mut v = S.lock().unwrap(); v.push(x)` appends to S
                 .map(|n| alias_resolve(cx, &n));
-            if matches!(m.method.to_string().as_str(), "push" | "push_str") {
+            if matches!(m.method.to_string().as_str(), "push" | "push_str" | "write_str") {
                 let method = m.method.to_string();
                 let Some(name) = recv_name.clone() else {
                     refuse(
@@ -5025,6 +5044,23 @@ fn lower_expr_stmt(e: &syn::Expr, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) ->
                     "args": []
                 })));
             }
+            // `v.insert(i, x)` on a proven array — Rust inserts at index
+            // and returns (); lower to a statement that performs the splice
+            // mutation and yields no value, so value-position uses do not
+            // receive the splice's removed-element array.
+            if m.method == "insert" && m.args.len() == 2 && matches!(recv_ty, Ty::Arr(..)) {
+                let v = value_expr(&m.receiver, cx);
+                return Some(expr_stmt(json!({
+                    "type": "MethodCall",
+                    "object": v,
+                    "method": "splice",
+                    "args": [
+                        value_expr(&m.args[0], cx),
+                        json!({"type": "Num", "value": 0}),
+                        value_expr(&m.args[1], cx),
+                    ],
+                })));
+            }
             // `v.extend(src)` — Rust's Extend: append every element of
             // `src` to `v`, IN ORDER, `src` evaluated once (Rust consumes
             // the iterator / the Vec). The append is array_append_stmt's
@@ -5058,7 +5094,7 @@ fn lower_expr_stmt(e: &syn::Expr, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) ->
                     Some((head, steps)) => {
                         let tmp = fresh_tmp(cx, "__sh2x");
                         if let Some(while_node) =
-                            collect_chain_stmt(&tmp, head, steps, cx, out)
+                            collect_chain_stmt(&tmp, head, steps, cx, out, false)
                         {
                             out.push(while_node);
                         }
@@ -5237,6 +5273,9 @@ fn lower_expr_stmt(e: &syn::Expr, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) ->
             if p.path.leading_colon.is_some()
                 || p.path.segments.first().map(|s| s.ident == "crate" || s.ident == "super" || s.ident == "self").unwrap_or(false)
                 || disp.starts_with("crate::") || disp.starts_with("super::") || disp.starts_with("self::") || disp.starts_with("::")
+                || (p.path.segments.len() == 2
+                    && (cx.structs.borrow().contains_key(&p.path.segments[0].ident.to_string())
+                        || cx.enums.iter().any(|e| e == &p.path.segments[0].ident.to_string())))
             {
                 return Some(expr_stmt(fn_call_expr(&disp, &c.args, "exec", cx)));
             }
@@ -5660,7 +5699,14 @@ fn plain_assign(a: &syn::ExprAssign, cx: &Cx, out: &mut Vec<Value>) -> Value {
             return argv_store_stmt(&nm);
         }
         if let Some((src_expr, steps)) = parse_collect_chain(&a.right, cx) {
-            let node = collect_chain_stmt(&name, src_expr, steps, cx, out);
+            let node = collect_chain_stmt(&name, src_expr, steps, cx, out, false);
+            return match node {
+                Some(v) => v,
+                None => refuse("iterator chain produced no loop", a.right.span()),
+            };
+        }
+        if let Some((src_expr, steps)) = parse_count_chain(&a.right, cx) {
+            let node = collect_chain_stmt(&name, src_expr, steps, cx, out, true);
             return match node {
                 Some(v) => v,
                 None => refuse("iterator chain produced no loop", a.right.span()),
@@ -8558,6 +8604,20 @@ fn parse_collect_chain<'a>(
     walk_iter_chain_opt(&collect.receiver, cx, true)
 }
 
+/// Parse `SRC.<steps...>.count()` into (SRC, ordered steps). Same
+/// supported steps as the collect chain; the terminal counts the
+/// elements that survive the filters instead of building an array.
+fn parse_count_chain<'a>(
+    e: &'a syn::Expr,
+    cx: &Cx,
+) -> Option<(&'a syn::Expr, Vec<Step<'a>>)> {
+    let count = as_method_call(e, "count")?;
+    if !count.args.is_empty() || count.turbofish.is_some() {
+        return None;
+    }
+    walk_iter_chain_opt(&count.receiver, cx, true)
+}
+
 /// Lower `let D = SRC.iter().map(F).collect();` — accumulator + index
 /// loop + setArrayAppend, all existing A1 shapes:
 ///   setArray(D, [])
@@ -8572,6 +8632,7 @@ fn collect_chain_stmt(
     steps: Vec<Step>,
     cx: &Cx,
     out: &mut Vec<Value>,
+    count_only: bool,
 ) -> Option<Value> {
     // The SOURCE may be a plain binding OR any expression yielding an
     // array — a struct field (`acc.init.into_iter()…collect()`), a call
@@ -8694,11 +8755,16 @@ fn collect_chain_stmt(
     let cur = format!("__sh2v{}", { let mut c = cx.tmp.borrow_mut(); *c += 1; c });
 
     // pre-loop: fresh accumulator + hoisted bound + zeroed index
-    out.push(set_array_stmt(dst, vec![]));
-    cx.vars.borrow_mut().insert(
-        dst.to_string(),
-        Ty::Arr(Some(Box::new(res_ty.clone())), None),
-    );
+    if count_only {
+        out.push(assign_stmt(dst, str_lit("0")));
+        cx.vars.borrow_mut().insert(dst.to_string(), Ty::Int);
+    } else {
+        out.push(set_array_stmt(dst, vec![]));
+        cx.vars.borrow_mut().insert(
+            dst.to_string(),
+            Ty::Arr(Some(Box::new(res_ty.clone())), None),
+        );
+    }
     out.push(assign_stmt(
         &lenv,
         match &bound_lit {
@@ -8769,7 +8835,6 @@ fn collect_chain_stmt(
             // pair is never materialized. rev flips the element read.
             Step::Enumerate => {}
             Step::Rev => {}
-            Step::Skip(_) => {} // folded into the hoisted bound
             Step::Map(f) => {
                 // (the rebound holder carries the STEP RESULT's proven
                 // type so later filters see it)
@@ -8927,7 +8992,14 @@ fn collect_chain_stmt(
         .get(&cur)
         .cloned()
         .unwrap_or(Ty::Unknown);
-    loop_body.push(array_append_stmt(dst, vec![holder_read(&cur, &cur_ty, cx)]));
+    if count_only {
+        loop_body.push(assign_stmt(
+            dst,
+            arith_bin("+", arith_var(dst), arith_num(1)),
+        ));
+    } else {
+        loop_body.push(array_append_stmt(dst, vec![holder_read(&cur, &cur_ty, cx)]));
+    }
     loop_body.push(assign_stmt(
         &idx,
         arith_bin("+", arith_var(&idx), arith_num(1)),
@@ -11420,7 +11492,7 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                 let tmp = fresh_tmp(cx, "__sh2c");
                 let mut stmts = Vec::new();
                 if let Some(while_node) =
-                    collect_chain_stmt(&tmp, src_expr, steps, cx, &mut stmts)
+                    collect_chain_stmt(&tmp, src_expr, steps, cx, &mut stmts, false)
                 {
                     stmts.push(while_node);
                     cx.hoist.borrow_mut().extend(stmts);
@@ -11430,6 +11502,19 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                     // arrayItems returns the native array, exactly what
                     // `let b = a` lowers through.
                     return array_items_call(&tmp);
+                }
+            }
+            // `SRC.iter()...count()` in value position: hoist the counting
+            // loop into a temp and answer the temp (an Int).
+            if let Some((src_expr, steps)) = parse_count_chain(e, cx) {
+                let tmp = fresh_tmp(cx, "__sh2c");
+                let mut stmts = Vec::new();
+                if let Some(while_node) =
+                    collect_chain_stmt(&tmp, src_expr, steps, cx, &mut stmts, true)
+                {
+                    stmts.push(while_node);
+                    cx.hoist.borrow_mut().extend(stmts);
+                    return get_var(&tmp);
                 }
             }
             // A chain in RECEIVER position — `…collect().len()`. The
@@ -11444,7 +11529,24 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                 let tmp = fresh_tmp(cx, "__sh2c");
                 let mut stmts = Vec::new();
                 if let Some(while_node) =
-                    collect_chain_stmt(&tmp, src_expr, steps, cx, &mut stmts)
+                    collect_chain_stmt(&tmp, src_expr, steps, cx, &mut stmts, false)
+                {
+                    stmts.push(while_node);
+                    cx.hoist.borrow_mut().extend(stmts);
+                    let tmp_expr: syn::Expr = syn::parse_str(&tmp)
+                        .expect("fresh_tmp yields a plain identifier");
+                    let mut re = (*m).clone();
+                    re.receiver = Box::new(tmp_expr);
+                    return value_expr(&syn::Expr::MethodCall(re), cx);
+                }
+            }
+            // `…count()` in receiver position — hoist the counting loop
+            // into an Int temp and re-dispatch the outer method on it.
+            if let Some((src_expr, steps)) = parse_count_chain(&m.receiver, cx) {
+                let tmp = fresh_tmp(cx, "__sh2c");
+                let mut stmts = Vec::new();
+                if let Some(while_node) =
+                    collect_chain_stmt(&tmp, src_expr, steps, cx, &mut stmts, true)
                 {
                     stmts.push(while_node);
                     cx.hoist.borrow_mut().extend(stmts);
@@ -11547,7 +11649,7 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
             // with the miscount the core request describes. String::len()
             // stays refused elsewhere: Rust counts BYTES, .length counts
             // UTF-16 units — not interchangeable.
-            if rust_name == "len" && matches!(recv_ty, Ty::Arr(..)) {
+            if (rust_name == "len" || rust_name == "count") && matches!(recv_ty, Ty::Arr(..)) {
                 let recv_name = match &*m.receiver {
                     syn::Expr::Path(p) if p.qself.is_none() => single_path(p)
                         // a BORROW LOCAL's length is its CELL's length
@@ -11697,7 +11799,7 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
             // The index HOISTS: the A1 key is an arith AST and a field
             // read cannot ride one, so `self.tokens.get(self.current)`
             // assigns the index once first (Rust evaluates it once too).
-            if rust_name == "get" && m.args.len() == 1 && matches!(recv_ty, Ty::Arr(..)) {
+            if (rust_name == "get" || rust_name == "nth") && m.args.len() == 1 && matches!(recv_ty, Ty::Arr(..)) {
                 // A non-path receiver (`self.tokens`) ADOPTS into a temp
                 // first — the array builtins read a store NAME, and Rust
                 // evaluates the receiver once here too. setArray, never
@@ -11978,10 +12080,10 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
             if rust_name == "ok" && m.args.is_empty() {
                 return value_expr(&m.receiver, cx);
             }
-            if matches!(recv_ty, Ty::Opt(_)) {
+            if matches!(recv_ty, Ty::Opt(_) | Ty::Unknown) {
                 match rust_name.as_str() {
-                    "as_deref" | "as_ref" | "as_mut" | "unwrap_or_default" | "copied" | "cloned" => {
-                        if !m.args.is_empty() {
+                    "as_deref" | "as_ref" | "as_mut" | "unwrap_or_default" | "or_default" | "copied" | "cloned" | "ok_or_else" | "map_err" => {
+                        if !m.args.is_empty() && !matches!(rust_name.as_str(), "ok_or_else" | "map_err") {
                             refuse("option method with arguments", m.span());
                         }
                         return value_expr(&m.receiver, cx);
@@ -12662,7 +12764,7 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
             // byte string. On a Bytes receiver it is identity (the view
             // already is the bytes).
             if rust_name == "as_bytes" {
-                if matches!(recv_ty, Ty::Str) {
+                if matches!(recv_ty, Ty::Str | Ty::Unknown) {
                     return json!({
                         "args": [value_expr(&m.receiver, cx)],
                         "func": "bytesOf", "purity": "PureCpu", "type": "Call"
@@ -13069,9 +13171,39 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                     "args": []
                 });
             }
+            // `v.remove(i)` on a proven array — Rust removes and returns
+            // the element; lower to splice(i, 1) and take its first result.
+            if rust_name == "remove"
+                && matches!(recv_ty, Ty::Arr(..))
+                && m.args.len() == 1
+            {
+                let tmp = fresh_tmp(cx, "__sh2rm");
+                let elem_ty = match &recv_ty {
+                    Ty::Arr(Some(t), _) => (**t).clone(),
+                    _ => Ty::Unknown,
+                };
+                let removed_ty = Ty::Arr(Some(Box::new(elem_ty.clone())), None);
+                cx.vars.borrow_mut().insert(tmp.clone(), removed_ty);
+                let idx = value_expr(&m.args[0], cx);
+                let splice_call = json!({
+                    "type": "MethodCall",
+                    "object": value_expr(&m.receiver, cx),
+                    "method": "splice",
+                    "args": [idx, json!({"type": "Num", "value": 1})],
+                });
+                cx.hoist.borrow_mut().push(set_array_stmt(&tmp, vec![splice_call]));
+                if ty_is_array_value(&elem_ty, cx) {
+                    return array_index_raw(&tmp, json!({"type": "Arith", "ast": {"type": "Num", "value": 0}}));
+                }
+                return array_index_pos(&tmp, json!({"type": "Arith", "ast": {"type": "Num", "value": 0}}));
+            }
             let js_name_raw = match (&recv_ty, rust_name.as_str()) {
                 (Ty::Str, "contains") => "includes",
                 (Ty::Bytes, "contains") => "includes",
+                // `s.repeat(n)` — Rust's str::repeat ≡ String.prototype.repeat
+                // (n repetitions; n < 0 panics in Rust and is clamped to 0
+                // in JS — the frontend refuses negative literals elsewhere).
+                (Ty::Str, "repeat") => "repeat",
                 // Vec/HashSet<String>::contains(&str) → JS
                 // arr.includes(str): elementwise == on strings is the
                 // same comparison — the NaN/SameValueZero edge that
@@ -13088,10 +13220,15 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                 // stays on the proven element type, never the method
                 // name.
                 (Ty::Arr(Some(e), _), "contains")
-                    if matches!(&**e, Ty::Str | Ty::Int) =>
+                    if matches!(&**e, Ty::Str | Ty::Int | Ty::Unknown) =>
                 {
                     "includes"
                 }
+                // unproven element type (e.g. a param whose element type did
+                // not propagate): treat as the Str/Int convention above —
+                // `includes` is the exact JS twin for the values actually
+                // stored (SameValueZero), matching the Unknown-receiver arm.
+                (Ty::Arr(None, _), "contains") => "includes",
                 // Vec<String>::join(sep) ≡ arr.join(sep): both join
                 // with the separator and yield "" for an empty vec
                 (Ty::Arr(Some(e), _), "join") if matches!(&**e, Ty::Str) => "join",
@@ -13178,6 +13315,9 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                 // shIR→shIR transform (transforms/method_lowerings.rs);
                 // this arm only emits the MethodCall the transform matches.
                 (Ty::Arr(..), "reverse") if m.args.is_empty() => "reverse",
+                // Array-receiver methods with a direct JS twin.
+                (Ty::Arr(..), "any") => "some",
+                (Ty::Arr(..), "map") => "map",
                 // `x.as_ref()` — the shared-borrow VIEW, on every
                 // receiver the std/serde surface offers (`Option`,
                 // `Result`, `Box`, `Cell`, `Mutex`, `Rc`, anything
@@ -13202,7 +13342,7 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                 // against 275 call sites, so every one of them is the
                 // std view — an unproven receiver (`Ty::Unknown`) was
                 // otherwise refusing on 2 files.
-                (_, "as_ref") | (_, "as_deref") if m.args.is_empty() => "<identity>",
+                (_, "as_ref") | (_, "as_deref") | (_, "downcast_ref") if m.args.is_empty() => "<identity>",
                 _ => refuse(
                     &format!(
                         "method `{}` on {}receiver (no proven JS-equivalent yet)",
@@ -13274,6 +13414,7 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
             }
             if tyname == "u8" || tyname == "u32" || tyname == "u64"
                 || tyname == "usize" || tyname == "i32" || tyname == "i64"
+                || tyname == "i128" || tyname == "u128"
             {
                 return value_expr(&c.expr, cx);
             }
@@ -13353,6 +13494,9 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                         .first()
                         .map(|s| s.ident == "crate" || s.ident == "super" || s.ident == "self")
                         .unwrap_or(false)
+                    || (p.path.segments.len() == 2
+                        && (cx.structs.borrow().contains_key(&p.path.segments[0].ident.to_string())
+                            || cx.enums.iter().any(|e| e == &p.path.segments[0].ident.to_string())))
                 {
                     let name = call_display(p, cx);
                     return fn_call_expr(&name, &c.args, "fnValue", cx);
