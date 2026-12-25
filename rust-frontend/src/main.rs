@@ -5069,6 +5069,23 @@ fn lower_expr_stmt(e: &syn::Expr, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) ->
                     "type": "If",
                 }));
             }
+            if m.method == "retain" && m.args.len() == 1 && matches!(recv_ty, Ty::Arr(..)) {
+                let Some(name) = recv_name.clone() else {
+                    refuse("retain target (a plain variable receiver is required)", m.receiver.span());
+                };
+                let Some(syn::Expr::Closure(c)) = m.args.first() else {
+                    refuse("retain expects a closure predicate", m.span());
+                };
+                let tmp = fresh_tmp(cx, "__sh2ret");
+                let src_path: syn::Expr = syn::parse_str(&name).expect("name");
+                let steps = vec![Step::Iter, Step::Filter(c)];
+                if let Some(while_node) = collect_chain_stmt(&tmp, &src_path, steps, cx, out, false) {
+                    out.push(while_node);
+                } else {
+                    refuse("retain produced no loop", m.span());
+                }
+                return Some(set_array_stmt(&name, vec![array_items_call(&tmp)]));
+            }
             if m.method == "clear" {
                 let Some(name) = recv_name.clone() else {
                     refuse(
