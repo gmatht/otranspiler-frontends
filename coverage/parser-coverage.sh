@@ -118,7 +118,7 @@ run_frontend perl-sh-go "$FE/perl-sh-go/perl-sh-go" "unsupported" \
 # rust — the sh2perl core's own Rust (real Rust; all library crates —
 # every file is a REFUSE at the "only fn main" item gate unless it has
 # main, which is the honest measure of the v0.1 subset)
-run_frontend rust-frontend "$FE/rust-frontend/target/debug/rust-frontend" "unsupported Rust:" \
+run_frontend rust-frontend "$FE/rust-frontend/target/release/rust-frontend" "unsupported Rust:" \
   "sh2perl/src/*.rs + cli/src/*.rs (40, library crates)" \
   "$ROOT"/sh2perl/src/*.rs "$ROOT"/sh2perl/cli/src/*.rs
 

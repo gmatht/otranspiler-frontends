@@ -9,7 +9,11 @@ names.
 Gate: `harness/corpus-c.sh [--gate] [--verbose]` — the oracle is the
 native gcc compile+run of each example; every backend target must
 reproduce the same stdout. The frontend is c-sh-go (the C frontend);
-the same A1 feeds every backend renderer.
+the same A1 feeds every backend renderer. The `filc` target renders the
+C target with `--fil-c` and compiles it with Fil-C (`filcc`). Use
+`harness/corpus-c.sh --only filc` or `--fil-c` to run it. A Fil-C trap, a
+stub hit, or a Fil-C compile failure is a red cell. Set `FILCC` to the
+Fil-C compiler path when `filcc` is not on PATH.
 
 Coverage contract: the corpus includes at least every construct the
 cpp-sh-go frontend's corpus (testdata_cpp) exercises — printf/puts,
