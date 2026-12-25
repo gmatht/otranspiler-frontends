@@ -7964,8 +7964,12 @@ fn call_target(p: &syn::ExprPath, cx: &Cx) -> Option<String> {
     }
     // deeper crate/mod paths (`crate::transforms::builtin::f`) resolve by
     // their LAST segment — consistent with the inline-mod flattening that
-    // already registers nested fns under their bare names
-    if segs.len() >= 2 && segs.iter().all(|s| s.arguments.is_none()) {
+    // already registers nested fns under their bare names. This fallback
+    // applies only to paths of THREE OR MORE segments: a two-segment
+    // path is an associated function (`Type::method`) on a known local
+    // type, which must resolve through the mangling above or refuse —
+    // never silently fall back to a free function of the same name.
+    if segs.len() >= 3 && segs.iter().all(|s| s.arguments.is_none()) {
         let last = segs.last().unwrap().ident.to_string();
         if known(&last) {
             return Some(last);
@@ -12155,6 +12159,27 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                                 rust_name, ty_name, w
                             ),
                             None => format!("no method `{}` on struct `{}`", rust_name, ty_name),
+                        },
+                        m.method.span(),
+                    );
+                }
+                let mut call_args: Vec<syn::Expr> = vec![(*m.receiver).clone()];
+                call_args.extend(m.args.iter().cloned());
+                return fn_call_expr_values(&target, call_args, "fnValue", cx);
+            }
+            if let Ty::Enum(ty_name) = &recv_ty {
+                // inherent method dispatch on a known local enum type:
+                // `obj.m(args)` -> fnValue("Type_m", [obj, args...]).
+                let target = format!("{}_{}", ty_name, rust_name);
+                if !cx.is_fn(&target) {
+                    let why = cx.dropped.borrow().get(&target).cloned();
+                    refuse(
+                        &match why {
+                            Some(w) => format!(
+                                "no method `{}` on enum `{}` (dropped: {})",
+                                rust_name, ty_name, w
+                            ),
+                            None => format!("no method `{}` on enum `{}`", rust_name, ty_name),
                         },
                         m.method.span(),
                     );
