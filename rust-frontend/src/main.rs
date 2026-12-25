@@ -5086,6 +5086,52 @@ fn lower_expr_stmt(e: &syn::Expr, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) ->
                 }
                 return Some(set_array_stmt(&name, vec![array_items_call(&tmp)]));
             }
+            if m.method == "resize" && m.args.len() == 2 && matches!(recv_ty, Ty::Arr(..)) {
+                let Some(name) = recv_name.clone() else {
+                    refuse("resize target (a plain variable receiver is required)", m.receiver.span());
+                };
+                let newsize_tmp = fresh_tmp(cx, "__sh2n");
+                let len_tmp = fresh_tmp(cx, "__sh2l");
+                let count_tmp = fresh_tmp(cx, "__sh2c");
+                let i_tmp = fresh_tmp(cx, "__sh2i");
+                let val = value_expr(&m.args[1], cx);
+                let ih = std::mem::take(&mut *cx.hoist.borrow_mut());
+                {
+                    let mut h = cx.hoist.borrow_mut();
+                    h.extend(ih);
+                    h.push(assign_stmt(&newsize_tmp, value_expr(&m.args[0], cx)));
+                }
+                cx.vars.borrow_mut().insert(newsize_tmp.clone(), Ty::Int);
+                out.push(assign_stmt(&len_tmp, json!({"args":[str_lit(&name)],"func":"arrayLen","purity":"PureCpu","type":"Call"})));
+                cx.vars.borrow_mut().insert(len_tmp.clone(), Ty::Int);
+                // shrink if needed
+                out.push(json!({
+                    "cond": test_call(&format!("${} -lt ${}", newsize_tmp, len_tmp)),
+                    "then": [expr_stmt(json!({
+                        "type":"MethodCall","object":get_var(&name),"method":"splice",
+                        "args":[get_var(&newsize_tmp), arith_bin("-", arith_var(&len_tmp), arith_var(&newsize_tmp))],
+                    }))],
+                    "elsifs": [], "else": [], "type":"If",
+                }));
+                // grow count
+                out.push(assign_stmt(&count_tmp, arith_bin("-", arith_var(&newsize_tmp), arith_var(&len_tmp))));
+                cx.vars.borrow_mut().insert(count_tmp.clone(), Ty::Int);
+                out.push(assign_stmt(&i_tmp, arith_num(0)));
+                cx.vars.borrow_mut().insert(i_tmp.clone(), Ty::Int);
+                out.push(json!({
+                    "cond": test_call(&format!("${} -gt 0", count_tmp)),
+                    "then": [json!({
+                        "type":"While",
+                        "cond": test_call(&format!("${} -lt ${}", i_tmp, count_tmp)),
+                        "body": [
+                            array_append_stmt(&name, vec![val.clone()]),
+                            assign_stmt(&i_tmp, arith_bin("+", arith_var(&i_tmp), arith_num(1))),
+                        ],
+                    })],
+                    "elsifs": [], "else": [], "type":"If",
+                }));
+                return Some(expr_stmt(json!({"type":"Num","value":0})));
+            }
             if m.method == "clear" {
                 let Some(name) = recv_name.clone() else {
                     refuse(
