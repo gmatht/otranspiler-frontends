@@ -51,6 +51,35 @@ templates, classes (use `struct` for data-only), `std::`/`::`,
 references `int&`, `new` with constructor args or pointer types,
 `delete` of a non-identifier.
 
+## Parse-only mode (full C++ syntax, no lowering)
+
+`cpp-sh-go --parse <file.cc>` runs tree-sitter-cpp over the whole file
+and reports the first syntax error or missing token. It does NOT apply
+the lowering whitelist: full C++ files (classes, templates, namespaces,
+exceptions, STL) can parse even though `--shir` refuses them.
+
+Raw C++ needs macro expansion first. Qt/KDE statement macros
+(`Q_UNUSED(x)`, `Q_GLOBAL_STATIC(...)`, `Q_OBJECT`) have no trailing
+semicolon, so raw tree-sitter reports missing `;`. Use:
+
+```
+cpp-sh-go --parse --preprocess --compiler g++ \
+  --cpp-flag=<define/include/flag>... <file.cc>
+```
+
+This runs `g++ -E -x c++ <flags> <file>`, keeps the preprocessed lines
+from `<file>` only (drops system headers), and parses them. Flags come
+from the build (`compile_commands.json` or `build.ninja` DEFINES,
+INCLUDES, and `-std=`).
+
+Measured on the KDE `inventory/sources/src` tree:
+- Raw `--parse` (no preprocessor): 2241/4230 `.cpp` passed.
+- Preprocessed `--parse` with `build.ninja` flags, sample of 4 files per
+  framework (37 groups): 139/143 passed. The 4 failures: 3 tree-sitter
+  grammar gaps (`.*` pointer-to-member call, `[[deprecated]]` in a
+  template parameter, `new char *[N]`) and 1 missing private header in
+  the build flags.
+
 ## Gate
 
 `make test` = the cpp gate (refusals + ingress acceptance via

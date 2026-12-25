@@ -64,6 +64,35 @@ var allowedKinds = map[string]bool{
 	"field_initializer_list": true,
 }
 
+// Parse checks full C++ syntax with tree-sitter-cpp, without the
+// lowering whitelist. It reports the first syntax error or missing
+// token. Use this to test whether a C++ file parses; to lower a file,
+// Shir still applies the whitelist (REFUSE > GUESS).
+func Parse(src string) error {
+	parser := sitter.NewParser()
+	parser.SetLanguage(cpp.GetLanguage())
+	tree := parser.Parse(nil, []byte(src))
+	return syntaxCheck(tree.RootNode())
+}
+
+// syntaxCheck walks every child (named and anonymous) because a
+// missing token can be an anonymous node.
+func syntaxCheck(n *sitter.Node) error {
+	if n.IsError() || n.IsMissing() {
+		kind := n.Type()
+		if n.IsMissing() {
+			return fmt.Errorf("C++ syntax error at line %d: missing %s", n.StartPoint().Row+1, kind)
+		}
+		return fmt.Errorf("C++ syntax error at line %d: %s", n.StartPoint().Row+1, kind)
+	}
+	for i := 0; i < int(n.ChildCount()); i++ {
+		if err := syntaxCheck(n.Child(i)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // treeCheck parses src with tree-sitter-cpp and refuses the first NAMED
 // node outside the whitelist (or a syntax-error node). The whole file
 // is parsed first — tree-sitter's error tolerance is what makes
