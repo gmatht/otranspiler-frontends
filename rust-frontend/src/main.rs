@@ -5014,6 +5014,29 @@ fn lower_expr_stmt(e: &syn::Expr, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) ->
             // append), and the receiver is the plain variable or the cell
             // a guard chain aliases — `ARRAY_HOMED.with(|a|
             // a.borrow_mut().clear())` is the shape that needed it.
+            if m.method == "pop" && m.args.is_empty() && matches!(recv_ty, Ty::Arr(..)) {
+                let Some(name) = recv_name.clone() else {
+                    refuse("pop target (a plain variable receiver is required)", m.receiver.span());
+                };
+                let len_tmp = fresh_tmp(cx, "__sh2n");
+                let idx_tmp = fresh_tmp(cx, "__sh2i");
+                out.push(assign_stmt(&len_tmp, json!({"args":[str_lit(&name)],"func":"arrayLen","purity":"PureCpu","type":"Call"})));
+                cx.vars.borrow_mut().insert(len_tmp.clone(), Ty::Int);
+                out.push(assign_stmt(&idx_tmp, arith_bin("-", arith_var(&len_tmp), arith_num(1))));
+                cx.vars.borrow_mut().insert(idx_tmp.clone(), Ty::Int);
+                return Some(json!({
+                    "cond": test_call(&format!("${} -gt 0", len_tmp)),
+                    "then": [expr_stmt(json!({
+                        "type": "MethodCall",
+                        "object": get_var(&name),
+                        "method": "splice",
+                        "args": [get_var(&idx_tmp), json!({"type":"Num","value":1})],
+                    }))],
+                    "elsifs": [],
+                    "else": [],
+                    "type": "If",
+                }));
+            }
             if m.method == "clear" {
                 let Some(name) = recv_name.clone() else {
                     refuse(
@@ -13196,6 +13219,63 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                     return array_index_raw(&tmp, json!({"type": "Arith", "ast": {"type": "Num", "value": 0}}));
                 }
                 return array_index_pos(&tmp, json!({"type": "Arith", "ast": {"type": "Num", "value": 0}}));
+            }
+            // `v.pop()` on a PROVEN array — Rust removes the last element
+            // and returns `Some(elem)` (or None on an empty array). The
+            // removed element is taken through splice(len-1, 1) into a
+            // temp; the answer is element 0 of that temp, or "" (None)
+            // when the array was empty. A plain variable receiver is
+            // required, exactly like push/clear, so the mutation lands on
+            // the store the rest of the program reads.
+            if rust_name == "pop"
+                && m.args.is_empty()
+                && matches!(recv_ty, Ty::Arr(..))
+            {
+                let Some(name) = recv_name.clone() else {
+                    refuse("pop target (a plain variable receiver is required)", m.receiver.span());
+                };
+                let elem_ty = match &recv_ty {
+                    Ty::Arr(Some(t), _) => (**t).clone(),
+                    _ => Ty::Unknown,
+                };
+                let res_tmp = fresh_tmp(cx, "__sh2pop");
+                let len_tmp = fresh_tmp(cx, "__sh2n");
+                let idx_tmp = fresh_tmp(cx, "__sh2i");
+                let removed_tmp = fresh_tmp(cx, "__sh2rm");
+                cx.vars.borrow_mut().insert(res_tmp.clone(), Ty::Opt(Box::new(elem_ty.clone())));
+                cx.vars.borrow_mut().insert(len_tmp.clone(), Ty::Int);
+                cx.vars.borrow_mut().insert(idx_tmp.clone(), Ty::Int);
+                cx.vars.borrow_mut().insert(
+                    removed_tmp.clone(),
+                    Ty::Arr(Some(Box::new(elem_ty.clone())), None),
+                );
+                let mut hoists = cx.hoist.borrow_mut();
+                hoists.push(assign_stmt(&res_tmp, str_lit("")));
+                hoists.push(assign_stmt(
+                    &len_tmp,
+                    json!({"args":[str_lit(&name)],"func":"arrayLen","purity":"PureCpu","type":"Call"}),
+                ));
+                hoists.push(json!({
+                    "cond": test_call(&format!("${} -gt 0", len_tmp)),
+                    "then": [
+                        assign_stmt(&idx_tmp, arith_bin("-", arith_var(&len_tmp), arith_num(1))),
+                        set_array_stmt(&removed_tmp, vec![json!({
+                            "type":"MethodCall",
+                            "object": get_var(&name),
+                            "method": "splice",
+                            "args": [get_var(&idx_tmp), json!({"type":"Num","value":1})],
+                        })]),
+                        assign_stmt(&res_tmp, if ty_is_array_value(&elem_ty, cx) {
+                            array_index_raw(&removed_tmp, json!({"type":"Arith","ast":{"type":"Num","value":0}}))
+                        } else {
+                            array_index_pos(&removed_tmp, json!({"type":"Arith","ast":{"type":"Num","value":0}}))
+                        }),
+                    ],
+                    "elsifs": [],
+                    "else": [],
+                    "type": "If",
+                }));
+                return get_var(&res_tmp);
             }
             let js_name_raw = match (&recv_ty, rust_name.as_str()) {
                 (Ty::Str, "contains") => "includes",
