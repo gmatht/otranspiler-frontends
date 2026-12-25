@@ -3898,11 +3898,11 @@ fn lower_local(local: &syn::Local, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) -
             return Some(argv_store_stmt(&name));
         }
         let parsed = parse_collect_chain(&init.expr, cx);
-        if let Some((src_expr, steps)) = parsed {
-            return collect_chain_stmt(&name, src_expr, steps, cx, out, false);
+        if let Some((src_expr, steps, as_string)) = parsed {
+            return collect_chain_stmt(&name, src_expr, steps, cx, out, false, as_string);
         }
         if let Some((src_expr, steps)) = parse_count_chain(&init.expr, cx) {
-            return collect_chain_stmt(&name, src_expr, steps, cx, out, true);
+            return collect_chain_stmt(&name, src_expr, steps, cx, out, true, false);
         }
         refuse(
             "iterator chain (only SRC.iter()[.map(closure-or-fn)].collect())",
@@ -4358,7 +4358,7 @@ fn infer_ty(e: &syn::Expr, cx: &Cx) -> Ty {
             // fine. Only a chain the lowering actually supports: other
             // `collect` receivers fall through to the arms below.
             if m.method == "collect" {
-                if let Some((src, steps)) = parse_collect_chain(e, cx) {
+                if let Some((src, steps, _as_string)) = parse_collect_chain(e, cx) {
                     let mut elem = match infer_ty(src, cx) {
                         Ty::Arr(Some(t), _) => *t,
                         _ => Ty::Unknown,
@@ -4423,6 +4423,24 @@ fn infer_ty(e: &syn::Expr, cx: &Cx) -> Ty {
                 // `env::var(k).map(|v| …).unwrap_or(false)` as
                 // Opt(Bool) so the unwrap_or arm below can fire (it is
                 // gated on a proven Opt receiver).
+                "and_then" => {
+                    if matches!(rty, Ty::Opt(_) | Ty::Unknown) {
+                        if let Some(syn::Expr::Closure(c)) = m.args.first() {
+                            if m.args.len() == 1 {
+                                let bt = infer_ty(&c.body, cx);
+                                return if matches!(bt, Ty::Opt(_)) { bt } else { Ty::Opt(Box::new(bt)) };
+                            }
+                        }
+                        if let Some(syn::Expr::Path(p)) = m.args.first() {
+                            if let Some(id) = single_path(p) {
+                                if let Some(t) = cx.fn_rets.get(&id.to_string()) {
+                                    return t.clone();
+                                }
+                            }
+                        }
+                    }
+                    Ty::Unknown
+                }
                 "map" => {
                     if matches!(rty, Ty::Opt(_) | Ty::Unknown) {
                         if let Some(syn::Expr::Closure(c)) = m.args.first() {
@@ -5079,7 +5097,7 @@ fn lower_expr_stmt(e: &syn::Expr, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) ->
                 let tmp = fresh_tmp(cx, "__sh2ret");
                 let src_path: syn::Expr = syn::parse_str(&name).expect("name");
                 let steps = vec![Step::Iter, Step::Filter(c)];
-                if let Some(while_node) = collect_chain_stmt(&tmp, &src_path, steps, cx, out, false) {
+                if let Some(while_node) = collect_chain_stmt(&tmp, &src_path, steps, cx, out, false, false) {
                     out.push(while_node);
                 } else {
                     refuse("retain produced no loop", m.span());
@@ -5212,7 +5230,7 @@ fn lower_expr_stmt(e: &syn::Expr, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) ->
                     Some((head, steps)) => {
                         let tmp = fresh_tmp(cx, "__sh2x");
                         if let Some(while_node) =
-                            collect_chain_stmt(&tmp, head, steps, cx, out, false)
+                            collect_chain_stmt(&tmp, head, steps, cx, out, false, false)
                         {
                             out.push(while_node);
                         }
@@ -5837,15 +5855,15 @@ fn plain_assign(a: &syn::ExprAssign, cx: &Cx, out: &mut Vec<Value>) -> Value {
             }
             return argv_store_stmt(&nm);
         }
-        if let Some((src_expr, steps)) = parse_collect_chain(&a.right, cx) {
-            let node = collect_chain_stmt(&name, src_expr, steps, cx, out, false);
+        if let Some((src_expr, steps, as_string)) = parse_collect_chain(&a.right, cx) {
+            let node = collect_chain_stmt(&name, src_expr, steps, cx, out, false, as_string);
             return match node {
                 Some(v) => v,
                 None => refuse("iterator chain produced no loop", a.right.span()),
             };
         }
         if let Some((src_expr, steps)) = parse_count_chain(&a.right, cx) {
-            let node = collect_chain_stmt(&name, src_expr, steps, cx, out, true);
+            let node = collect_chain_stmt(&name, src_expr, steps, cx, out, true, false);
             return match node {
                 Some(v) => v,
                 None => refuse("iterator chain produced no loop", a.right.span()),
@@ -8612,6 +8630,12 @@ enum Step<'a> {
     /// writes are the append and `setArray`, which REPLACES the array —
     /// so a clone and a shared reference are indistinguishable.
     Cloned,
+    /// `.inspect(F)` — runs F for its side effect, keeps the element
+    Inspect(&'a syn::ExprClosure),
+    /// `.filter_map(F)` — F returns an Option; None skips, Some(v) keeps v
+    FilterMap(&'a syn::ExprClosure),
+    /// `.step_by(N)` — advances the index by N each iteration
+    StepBy(u64),
 }
 
 fn as_method_call<'a>(e: &'a syn::Expr, name: &str) -> Option<&'a syn::ExprMethodCall> {
@@ -8676,6 +8700,42 @@ fn walk_iter_chain_opt<'a>(
                         }
                         rev.push(Step::Cloned);
                         node = &mc.receiver;
+                    }
+                    "inspect" => {
+                        if mc.args.len() != 1 {
+                            return None;
+                        }
+                        match &mc.args[0] {
+                            syn::Expr::Closure(c) => rev.push(Step::Inspect(c)),
+                            _ => return None,
+                        }
+                        node = &mc.receiver;
+                    }
+                    "filter_map" => {
+                        if mc.args.len() != 1 {
+                            return None;
+                        }
+                        match &mc.args[0] {
+                            syn::Expr::Closure(c) => rev.push(Step::FilterMap(c)),
+                            _ => return None,
+                        }
+                        node = &mc.receiver;
+                    }
+                    "step_by" => {
+                        if mc.args.len() != 1 {
+                            return None;
+                        }
+                        match mc.args.first() {
+                            Some(syn::Expr::Lit(l)) => match &l.lit {
+                                syn::Lit::Int(li) => {
+                                    let n: u64 = li.base10_parse().ok()?;
+                                    rev.push(Step::StepBy(n));
+                                    node = &mc.receiver;
+                                }
+                                _ => return None,
+                            },
+                            _ => return None,
+                        }
                     }
                     "iter" | "iter_mut" | "into_iter" => {
                         if !mc.args.is_empty() || mc.turbofish.is_some() {
@@ -8771,12 +8831,27 @@ fn walk_iter_chain_opt<'a>(
 fn parse_collect_chain<'a>(
     e: &'a syn::Expr,
     cx: &Cx,
-) -> Option<(&'a syn::Expr, Vec<Step<'a>>)> {
+) -> Option<(&'a syn::Expr, Vec<Step<'a>>, bool)> {
     let collect = as_method_call(e, "collect")?;
-    if !collect.args.is_empty() || collect.turbofish.is_some() && false {
-        // turbofished collect is allowed (the dst annotation types it)
+    if !collect.args.is_empty() {
+        return None;
     }
-    walk_iter_chain_opt(&collect.receiver, cx, true)
+    // detect a String collect target: `.collect::<String>()`
+    let mut as_string = false;
+    if let Some(tf) = &collect.turbofish {
+        for ga in &tf.args {
+            if let syn::GenericArgument::Type(syn::Type::Path(tp)) = ga {
+                if let Some(seg) = tp.path.segments.last() {
+                    let name = seg.ident.to_string();
+                    if name == "String" || name == "str" {
+                        as_string = true;
+                    }
+                }
+            }
+        }
+    }
+    let (src, steps) = walk_iter_chain_opt(&collect.receiver, cx, true)?;
+    Some((src, steps, as_string))
 }
 
 /// Parse `SRC.<steps...>.count()` into (SRC, ordered steps). Same
@@ -8808,6 +8883,7 @@ fn collect_chain_stmt(
     cx: &Cx,
     out: &mut Vec<Value>,
     count_only: bool,
+    as_string: bool,
 ) -> Option<Value> {
     // The SOURCE may be a plain binding OR any expression yielding an
     // array — a struct field (`acc.init.into_iter()…collect()`), a call
@@ -8862,6 +8938,10 @@ fn collect_chain_stmt(
                 // param-len fallback would miscount)
                 known_len = known_len.map(|l| l.saturating_sub(*k));
             }
+            Step::StepBy(n) => {
+                known_len = known_len.map(|l| (l + *n - 1) / *n);
+            }
+            Step::Inspect(_) | Step::FilterMap(_) => {}
             Step::Enumerate => enumerated = true,
             Step::Rev => reversed = !reversed,
             _ => {}
@@ -8921,7 +9001,8 @@ fn collect_chain_stmt(
             // pair is never materialized (bindings read position/element
             // directly), so the RESULT element type is unchanged
             Step::Enumerate | Step::Rev | Step::Take(_) | Step::Skip(_)
-            | Step::Iter | Step::Cloned | Step::Filter(_) => {}
+            | Step::Iter | Step::Cloned | Step::Filter(_) | Step::Inspect(_)
+            | Step::FilterMap(_) | Step::StepBy(_) => {}
         }
     }
 
@@ -8933,6 +9014,9 @@ fn collect_chain_stmt(
     if count_only {
         out.push(assign_stmt(dst, str_lit("0")));
         cx.vars.borrow_mut().insert(dst.to_string(), Ty::Int);
+    } else if as_string {
+        out.push(assign_stmt(dst, str_lit("")));
+        cx.vars.borrow_mut().insert(dst.to_string(), Ty::Str);
     } else {
         out.push(set_array_stmt(dst, vec![]));
         cx.vars.borrow_mut().insert(
@@ -8964,6 +9048,14 @@ fn collect_chain_stmt(
     //   per step: Map rebinds __cur via closure/fnValue; Filter skips on
     //   a proven-false predicate (Continue)
     let enumerated_any = steps.iter().any(|s| matches!(s, Step::Enumerate));
+    let step_inc: u64 = steps
+        .iter()
+        .rev()
+        .find_map(|s| match s {
+            Step::StepBy(n) => Some(*n),
+            _ => None,
+        })
+        .unwrap_or(1);
     let pos_ast = if reversed {
         // Rev's position is a LITERAL arithmetic over the bound, so the
         // guard above (dynamic bound ⇒ !reversed) keeps it out of this
@@ -8978,6 +9070,13 @@ fn collect_chain_stmt(
             "lhs": {"type": "Num", "value": bound.saturating_sub(1)},
             "op": "-",
             "rhs": {"name": idx, "type": "Var"},
+            "type": "Bin"
+        })
+    } else if step_inc > 1 {
+        json!({
+            "lhs": {"name": idx, "type": "Var"},
+            "op": "*",
+            "rhs": {"type": "Num", "value": step_inc},
             "type": "Bin"
         })
     } else {
@@ -9005,6 +9104,7 @@ fn collect_chain_stmt(
             Step::Iter | Step::Cloned => {}
             Step::Take(_) => {} // folded into the hoisted bound
             Step::Skip(_) => {} // folded into the hoisted bound + start offset
+            Step::StepBy(_) => {} // handled by step_inc
             // enumerate pairs (position, element): the position IS the
             // loop index and the element is arrayIndex(src, idx') — the
             // pair is never materialized. rev flips the element read.
@@ -9152,6 +9252,58 @@ fn collect_chain_stmt(
                     "type": "If",
                 }));
             }
+            Step::Inspect(c) => {
+                let Some(syn::Pat::Ident(pi)) = c.inputs.first() else {
+                    refuse("closure parameter pattern", c.inputs.span());
+                };
+                let pname = pi.ident.to_string();
+                let cur_ty = cx.vars.borrow().get(&cur).cloned().unwrap_or(Ty::Unknown);
+                cx.vars.borrow_mut().insert(pname.clone(), cur_ty.clone());
+                loop_body.push(holder_store(
+                    &pname,
+                    holder_read(&cur, &cur_ty, cx),
+                    &cur_ty,
+                    cx,
+                ));
+                match &*c.body {
+                    syn::Expr::Block(b) => lower_block(&b.block, cx, true, &mut loop_body),
+                    _ => {
+                        let _ = value_expr(&c.body, cx);
+                        flush_hoist(cx, &mut loop_body);
+                    }
+                }
+            }
+            Step::FilterMap(c) => {
+                let Some(syn::Pat::Ident(pi)) = c.inputs.first() else {
+                    refuse("closure parameter pattern", c.inputs.span());
+                };
+                let pname = pi.ident.to_string();
+                let cur_ty = cx.vars.borrow().get(&cur).cloned().unwrap_or(Ty::Unknown);
+                cx.vars.borrow_mut().insert(pname.clone(), cur_ty.clone());
+                loop_body.push(holder_store(
+                    &pname,
+                    holder_read(&cur, &cur_ty, cx),
+                    &cur_ty,
+                    cx,
+                ));
+                let v = value_expr(&c.body, cx);
+                flush_hoist(cx, &mut loop_body);
+                let v_ty = infer_ty(&c.body, cx);
+                loop_body.push(holder_store(&cur, v, &v_ty, cx));
+                cx.vars.borrow_mut().insert(cur.clone(), v_ty);
+                // None skips this element (the empty sentinel)
+                loop_body.push(json!({
+                    "cond": test_call(&format!("${} = \"\"", cur)),
+                    "then": [
+                        assign_stmt(&idx, arith_bin("+", arith_var(&idx), arith_num(1))),
+                        json!({"type": "Continue"}),
+                    ],
+                    "elsifs": [],
+                    "else": [],
+                    "type": "If",
+                }));
+            }
+            Step::StepBy(_) => {}
         }
     }
     // Collect: append the final element value. The READ follows the
@@ -9171,6 +9323,11 @@ fn collect_chain_stmt(
         loop_body.push(assign_stmt(
             dst,
             arith_bin("+", arith_var(dst), arith_num(1)),
+        ));
+    } else if as_string {
+        loop_body.push(assign_stmt(
+            dst,
+            str_concat(get_var(dst), holder_read(&cur, &cur_ty, cx)),
         ));
     } else {
         loop_body.push(array_append_stmt(dst, vec![holder_read(&cur, &cur_ty, cx)]));
@@ -11663,11 +11820,11 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
             // branch-in-value shape is_none / unwrap_or / the panic arm
             // use. Unparseable chains fall through to the method table
             // below and refuse with their own class message.
-            if let Some((src_expr, steps)) = parse_collect_chain(e, cx) {
+            if let Some((src_expr, steps, as_string)) = parse_collect_chain(e, cx) {
                 let tmp = fresh_tmp(cx, "__sh2c");
                 let mut stmts = Vec::new();
                 if let Some(while_node) =
-                    collect_chain_stmt(&tmp, src_expr, steps, cx, &mut stmts, false)
+                    collect_chain_stmt(&tmp, src_expr, steps, cx, &mut stmts, false, as_string)
                 {
                     stmts.push(while_node);
                     cx.hoist.borrow_mut().extend(stmts);
@@ -11685,7 +11842,7 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                 let tmp = fresh_tmp(cx, "__sh2c");
                 let mut stmts = Vec::new();
                 if let Some(while_node) =
-                    collect_chain_stmt(&tmp, src_expr, steps, cx, &mut stmts, true)
+                    collect_chain_stmt(&tmp, src_expr, steps, cx, &mut stmts, true, false)
                 {
                     stmts.push(while_node);
                     cx.hoist.borrow_mut().extend(stmts);
@@ -11700,11 +11857,11 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
             // evaluates before the method's arguments, exactly Rust's
             // left-to-right order. The re-dispatched receiver is a Path,
             // so it cannot re-enter this branch.
-            if let Some((src_expr, steps)) = parse_collect_chain(&m.receiver, cx) {
+            if let Some((src_expr, steps, as_string)) = parse_collect_chain(&m.receiver, cx) {
                 let tmp = fresh_tmp(cx, "__sh2c");
                 let mut stmts = Vec::new();
                 if let Some(while_node) =
-                    collect_chain_stmt(&tmp, src_expr, steps, cx, &mut stmts, false)
+                    collect_chain_stmt(&tmp, src_expr, steps, cx, &mut stmts, false, as_string)
                 {
                     stmts.push(while_node);
                     cx.hoist.borrow_mut().extend(stmts);
@@ -11721,7 +11878,7 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                 let tmp = fresh_tmp(cx, "__sh2c");
                 let mut stmts = Vec::new();
                 if let Some(while_node) =
-                    collect_chain_stmt(&tmp, src_expr, steps, cx, &mut stmts, true)
+                    collect_chain_stmt(&tmp, src_expr, steps, cx, &mut stmts, true, false)
                 {
                     stmts.push(while_node);
                     cx.hoist.borrow_mut().extend(stmts);
@@ -12284,7 +12441,7 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                         }
                         return value_expr(&m.receiver, cx);
                     }
-                    "map" => {
+                    "map" | "and_then" => {
                         // Some(f(v)) / None — under None≡"": a `""`
                         // receiver maps to `""`, else f(recv). The
                         // receiver evaluates ONCE (hoisted unless a
