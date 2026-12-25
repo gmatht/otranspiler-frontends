@@ -5048,7 +5048,7 @@ fn lower_expr_stmt(e: &syn::Expr, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) ->
                         "type": "MethodCall",
                         "object": get_var(&name),
                         "method": "splice",
-                        "args": [get_var(&idx_tmp), json!({"type":"Num","value":1})],
+                        "args": [get_var(&idx_tmp), json!({"type":"Arith","ast":{"type":"Num","value":1}})],
                     }))],
                     "elsifs": [],
                     "else": [],
@@ -5148,7 +5148,7 @@ fn lower_expr_stmt(e: &syn::Expr, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) ->
                     })],
                     "elsifs": [], "else": [], "type":"If",
                 }));
-                return Some(expr_stmt(json!({"type":"Num","value":0})));
+                return Some(expr_stmt(json!({"type":"Arith","ast":{"type":"Num","value":0}})));
             }
             if m.method == "clear" {
                 let Some(name) = recv_name.clone() else {
@@ -5192,7 +5192,7 @@ fn lower_expr_stmt(e: &syn::Expr, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) ->
                     "method": "splice",
                     "args": [
                         value_expr(&m.args[0], cx),
-                        json!({"type": "Num", "value": 0}),
+                        json!({"type": "Arith", "ast": {"type": "Num", "value": 0}}),
                         value_expr(&m.args[1], cx),
                     ],
                 })));
@@ -13542,7 +13542,7 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                     "type": "MethodCall",
                     "object": value_expr(&m.receiver, cx),
                     "method": "splice",
-                    "args": [idx, json!({"type": "Num", "value": 1})],
+                    "args": [idx, json!({"type": "Arith", "ast": {"type": "Num", "value": 1}})],
                 });
                 cx.hoist.borrow_mut().push(set_array_stmt(&tmp, vec![splice_call]));
                 if ty_is_array_value(&elem_ty, cx) {
@@ -13593,7 +13593,7 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                             "type":"MethodCall",
                             "object": get_var(&name),
                             "method": "splice",
-                            "args": [get_var(&idx_tmp), json!({"type":"Num","value":1})],
+                            "args": [get_var(&idx_tmp), json!({"type":"Arith","ast":{"type":"Num","value":1}})],
                         })]),
                         assign_stmt(&res_tmp, if ty_is_array_value(&elem_ty, cx) {
                             array_index_raw(&removed_tmp, json!({"type":"Arith","ast":{"type":"Num","value":0}}))
