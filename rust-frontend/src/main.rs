@@ -5037,6 +5037,38 @@ fn lower_expr_stmt(e: &syn::Expr, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) ->
                     "type": "If",
                 }));
             }
+            if m.method == "truncate" && m.args.len() == 1 && matches!(recv_ty, Ty::Arr(..)) {
+                let Some(name) = recv_name.clone() else {
+                    refuse("truncate target (a plain variable receiver is required)", m.receiver.span());
+                };
+                let newlen_tmp = fresh_tmp(cx, "__sh2n");
+                let len_tmp = fresh_tmp(cx, "__sh2l");
+                let count_tmp = fresh_tmp(cx, "__sh2c");
+                let iv = value_expr(&m.args[0], cx);
+                let ih = std::mem::take(&mut *cx.hoist.borrow_mut());
+                {
+                    let mut h = cx.hoist.borrow_mut();
+                    h.extend(ih);
+                    h.push(assign_stmt(&newlen_tmp, iv));
+                }
+                cx.vars.borrow_mut().insert(newlen_tmp.clone(), Ty::Int);
+                out.push(assign_stmt(&len_tmp, json!({"args":[str_lit(&name)],"func":"arrayLen","purity":"PureCpu","type":"Call"})));
+                cx.vars.borrow_mut().insert(len_tmp.clone(), Ty::Int);
+                out.push(assign_stmt(&count_tmp, arith_bin("-", arith_var(&len_tmp), arith_var(&newlen_tmp))));
+                cx.vars.borrow_mut().insert(count_tmp.clone(), Ty::Int);
+                return Some(json!({
+                    "cond": test_call(&format!("${} -gt 0", count_tmp)),
+                    "then": [expr_stmt(json!({
+                        "type": "MethodCall",
+                        "object": get_var(&name),
+                        "method": "splice",
+                        "args": [get_var(&newlen_tmp), get_var(&count_tmp)],
+                    }))],
+                    "elsifs": [],
+                    "else": [],
+                    "type": "If",
+                }));
+            }
             if m.method == "clear" {
                 let Some(name) = recv_name.clone() else {
                     refuse(
