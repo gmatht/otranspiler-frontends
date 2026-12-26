@@ -16,9 +16,27 @@ import (
 // statement macros (Q_UNUSED, Q_GLOBAL_STATIC, Q_OBJECT) have no
 // trailing semicolon, so raw tree-sitter reports missing ';'.
 func ParsePreprocessed(path, compiler string, flags []string) error {
-	abs, err := filepath.Abs(path)
+	src, err := preprocessMainFile(path, compiler, flags)
 	if err != nil {
 		return err
+	}
+	return Parse(src)
+}
+
+// EmitCppPreprocessed expands macros with the compiler's preprocessor, keeps
+// the lines from path, and runs the C++ emitter/transformer on them.
+func EmitCppPreprocessed(path, compiler string, flags []string) (string, error) {
+	src, err := preprocessMainFile(path, compiler, flags)
+	if err != nil {
+		return "", err
+	}
+	return EmitCpp(src)
+}
+
+func preprocessMainFile(path, compiler string, flags []string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
 	}
 	if compiler == "" {
 		compiler = "c++"
@@ -34,9 +52,9 @@ func ParsePreprocessed(path, compiler string, flags []string) error {
 		if len(msg) > 400 {
 			msg = msg[:400]
 		}
-		return fmt.Errorf("preprocess failed (%v): %s", err, msg)
+		return "", fmt.Errorf("preprocess failed (%v): %s", err, msg)
 	}
-	return Parse(filterMainFile(out.Bytes(), abs))
+	return filterMainFile(out.Bytes(), abs), nil
 }
 
 // filterMainFile keeps output lines whose preprocessor line marker names

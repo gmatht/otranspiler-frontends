@@ -80,6 +80,79 @@ Measured on the KDE `inventory/sources/src` tree:
   template parameter, `new char *[N]`) and 1 missing private header in
   the build flags.
 
+## C++ source emitter and Fil-C transform
+
+`cpp-sh-go --emit-cpp <file.cc>` parses full C++ with tree-sitter-cpp (the
+same parser as `--parse`) and emits C++ source text. Untouched source bytes
+are emitted verbatim, so comments, preprocessor lines and formatting stay
+intact. Use `--emit-cpp --preprocess --compiler g++ --cpp-flag=... <file.cc>`
+for files that need macro expansion, like `--parse --preprocess`.
+
+The emitter applies the safe Fil-C local pointer transform: when a
+pointer-sized integer local holds a pointer cast and every use of that local
+is a cast back to a pointer, the declaration becomes `void *` (or
+`const void *` for a const pointee) and the integer cast is removed. Example:
+
+```cpp
+uintptr_t addr = (uintptr_t) p;   // becomes:  void * addr = p;
+int *q = (int *) addr;            // unchanged
+```
+
+The transform refuses when the integer is used in arithmetic, comparison,
+calls, returns, tagged pointer math, or any other way.
+
+The emitter also rewrites safe **local tagged pointer** variables. A
+pointer-sized integer local that holds a pointer with tag bits becomes
+`void *`, and its tag math becomes the Fil-C `<stdfil.h>` helpers:
+
+```cpp
+uintptr_t d = reinterpret_cast<uintptr_t>(p) | uintptr_t(1u);
+if ((d & uintptr_t(1u)) == uintptr_t(1u)) {
+    int *q = reinterpret_cast<int *>(d & ~uintptr_t(1u));
+}
+// becomes:
+void * d = zorptr(p, static_cast<unsigned long>(uintptr_t(1u)));
+if (((reinterpret_cast<uintptr_t>(d) & static_cast<unsigned long>(uintptr_t(1u)))) == uintptr_t(1u)) {
+    int *q = reinterpret_cast<int *>(zandptr(d, static_cast<unsigned long>(~uintptr_t(1u))));
+}
+```
+
+Supported local forms: `quintptr`/`uintptr_t` etc. initialized or assigned from
+a pointer cast, optionally `|`, `&` or `^` with tag bits; pointer casts after
+an `&` mask; tag tests in comparisons (`==`, `!=`, `<`, `>`, `<=`, `>=`),
+conditions, `!`, `&&`, `||`; `|=`, `&=`, `^=` compound updates of the tag;
+and null checks (`!d`, `d == nullptr`, `d == 0`). The pointer source must be a
+pointer-typed local or parameter in the same function. A const-pointee source
+is wrapped with `const_cast<void *>(static_cast<const void *>(p))`.
+
+When any helper is used, the emitter adds one preamble at the file top:
+`#include <stdfil.h>` under `__PIZLONATOR_WAS_HERE__`, and guarded fallback
+inline helpers for non-Fil-C compilers (so the emitted source still compiles
+with a host C++ compiler for review).
+
+Refused (source stays byte-for-byte unchanged): candidate variables used in
+arithmetic, calls, returns, comparisons with non-null integers, integer copies,
+or masks that mention another pointer local; tag-sentinel locals that never
+receive a real pointer (for example `quintptr d = 0; d |= 1;`); fields,
+atomics, unions, arrays, and lambdas. Tag math with `+`/`-` (for example
+the `QReadWriteLock` reader-count updates), tagged pointer fields such as
+`QTaggedPointer::d`/`QVariant::Private`, and cross-function tag flows are
+still manual. Preprocessor branches and statement macros need
+`--preprocess`. Code: `emit.go`; tests: `emit_test.go` (`go test .`).
+
+## Fil-C unsafe-idiom scanner
+
+`cpp-sh-go --filc-scan [--preprocess [--compiler CXX]
+[--cpp-flag=FLAG]...] [--scan-tolerant] [--scan-3rdparty]
+<file-or-dir>...` uses tree-sitter-cpp to scan C/C++ files or directories
+for Fil-C unsafe idioms: pointer-to-integer casts, integer-to-pointer
+casts, tagged integer fields (including atomics), and local pointer round
+trips. It writes TSV rows `file<TAB>line<TAB>kind<TAB>detail` to stdout
+and exits non-zero if a file fails to parse. `--scan-tolerant` accepts a
+tree-sitter partial parse (needed for Qt macro-expanded grammar gaps);
+`--scan-3rdparty` includes `3rdparty` directories. Code: `filc_scan.go`;
+tests: `filc_scan_test.go`.
+
 ## Gate
 
 `make test` = the cpp gate (refusals + ingress acceptance via
