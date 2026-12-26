@@ -214,6 +214,172 @@ func TestFilcScanTaggedExpression(t *testing.T) {
 	if len(byKind[filcKindPtrToInt]) != 1 || len(byKind[filcKindIntToPtr]) != 1 {
 		t.Fatalf("expected ptr-to-int and int-to-ptr rows, got %+v", sites)
 	}
+	direct := byKind[filcKindDirectExprRoundTrip]
+	if len(direct) != 1 {
+		t.Fatalf("expected tagged OR cast to be direct-expr-roundtrip, got %+v", sites)
+	}
+	if !strings.Contains(direct[0].Detail, "math=false") {
+		t.Errorf("tagged OR cast must not report alignment math: %s", direct[0].Detail)
+	}
+	if got := len(byKind[filcKindAlignmentRoundTrip]); got != 0 {
+		t.Errorf("tagged OR cast must not be alignment-roundtrip, got %d", got)
+	}
+}
+
+func TestFilcScanDirectExprRoundTrip(t *testing.T) {
+	src := `#include <cstdint>
+int main() {
+    int x = 5;
+    int *p = &x;
+    void *q = (void *)(uintptr_t)p;
+    (void) q;
+    return 0;
+}
+`
+	sites, err := FilcScan(src)
+	if err != nil {
+		t.Fatalf("FilcScan failed: %v", err)
+	}
+	byKind := filcKinds(sites)
+	direct := byKind[filcKindDirectExprRoundTrip]
+	if len(direct) != 1 {
+		t.Fatalf("expected 1 direct-expr-roundtrip, got %d (%+v)", len(direct), sites)
+	}
+	if direct[0].Line != 5 {
+		t.Errorf("unexpected line: %+v", direct[0])
+	}
+	for _, want := range []string{"form=c", "type=void*", "origin=pointer", "math=false", "confidence=certain"} {
+		if !strings.Contains(direct[0].Detail, want) {
+			t.Errorf("missing %q in detail: %s", want, direct[0].Detail)
+		}
+	}
+	if got := len(byKind[filcKindAlignmentRoundTrip]); got != 0 {
+		t.Errorf("expected no alignment-roundtrip, got %d", got)
+	}
+}
+
+func TestFilcScanAlignmentRoundTrip(t *testing.T) {
+	src := `#include <cstdint>
+void *f(int *p) {
+    return (void *)(((uintptr_t)p + 15) & ~(uintptr_t)15);
+}
+int *g(int *p) {
+    return (int *)((uintptr_t)p & ~uintptr_t(1u));
+}
+void *h(int *p) {
+    return (void *)(quintptr(p) | 1);
+}
+`
+	sites, err := FilcScan(src)
+	if err != nil {
+		t.Fatalf("FilcScan failed: %v", err)
+	}
+	byKind := filcKinds(sites)
+	align := byKind[filcKindAlignmentRoundTrip]
+	if len(align) != 1 {
+		t.Fatalf("expected 1 alignment-roundtrip row (add/sub plus mask), got %d (%+v)", len(align), sites)
+	}
+	if !strings.Contains(align[0].Detail, "math=true") ||
+		!strings.Contains(align[0].Detail, "origin=pointer") {
+		t.Errorf("unexpected alignment detail: %s", align[0].Detail)
+	}
+	direct := byKind[filcKindDirectExprRoundTrip]
+	if len(direct) != 2 {
+		t.Fatalf("expected mask-only and tag-OR casts as direct-expr-roundtrip, got %d (%+v)", len(direct), sites)
+	}
+	for _, row := range direct {
+		if !strings.Contains(row.Detail, "math=false") {
+			t.Errorf("direct round-trip must report math=false: %s", row.Detail)
+		}
+	}
+}
+
+func TestFilcScanFunctionBoundary(t *testing.T) {
+	src := `#include <cstdint>
+uintptr_t getAddr(int *p) {
+    return (uintptr_t)p;
+}
+quintptr getAddr2(int *p) {
+    return quintptr(p);
+}
+void *use(int *p) {
+    void *a = (void *)getAddr(p);
+    void *b = reinterpret_cast<void *>(getAddr2(p));
+    (void) a;
+    (void) b;
+    return a;
+}
+`
+	sites, err := FilcScan(src)
+	if err != nil {
+		t.Fatalf("FilcScan failed: %v", err)
+	}
+	rows := filcKinds(sites)[filcKindFunctionBoundary]
+	if len(rows) != 4 {
+		t.Fatalf("expected 4 function-boundary rows (2 returns, 2 call casts), got %d (%+v)", len(rows), sites)
+	}
+	joined := ""
+	for _, r := range rows {
+		joined += r.Detail + "\n"
+	}
+	for _, want := range []string{
+		"context=return func=getAddr",
+		"context=return func=getAddr2",
+		"via=getAddr func=getAddr",
+		"via=getAddr2 func=getAddr2",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("missing %q in:\n%s", want, joined)
+		}
+	}
+}
+
+func TestFilcScanNewKindsClean(t *testing.T) {
+	src := `int add(int a, int b) { return a + b; }
+void *id(void *p) { return p; }
+void f(int *p) {
+    void *q = p;
+    (void) q;
+}
+`
+	sites, err := FilcScan(src)
+	if err != nil {
+		t.Fatalf("FilcScan failed: %v", err)
+	}
+	byKind := filcKinds(sites)
+	for _, kind := range []string{filcKindDirectExprRoundTrip, filcKindAlignmentRoundTrip, filcKindFunctionBoundary} {
+		if len(byKind[kind]) != 0 {
+			t.Errorf("expected no %s rows, got %+v", kind, byKind[kind])
+		}
+	}
+}
+
+func TestFilcScanOldPatternsStillReported(t *testing.T) {
+	src := `#include <cstdint>
+int main() {
+    int x = 5;
+    int *p = &x;
+    uintptr_t addr = (uintptr_t) p;
+    int *q = (int *) addr;
+    *q = 9;
+    return 0;
+}
+`
+	sites, err := FilcScan(src)
+	if err != nil {
+		t.Fatalf("FilcScan failed: %v", err)
+	}
+	byKind := filcKinds(sites)
+	if len(byKind[filcKindLocalRoundTrip]) != 1 ||
+		len(byKind[filcKindPtrToInt]) != 1 ||
+		len(byKind[filcKindIntToPtr]) != 1 {
+		t.Errorf("old kinds missing: %+v", sites)
+	}
+	for _, kind := range []string{filcKindDirectExprRoundTrip, filcKindAlignmentRoundTrip, filcKindFunctionBoundary} {
+		if len(byKind[kind]) != 0 {
+			t.Errorf("simple local round trip must not get %s: %+v", kind, byKind[kind])
+		}
+	}
 }
 
 func TestFilcScanMixedUseIsNotRoundTrip(t *testing.T) {

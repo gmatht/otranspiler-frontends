@@ -27,8 +27,9 @@
 //	    int *q = reinterpret_cast<int *>(zandptr(d, static_cast<unsigned long>(~uintptr_t(1u))));
 //
 // Tag-math uses (bitwise and/or/xor tag tests, masked casts, compound tag
-// updates) are rewritten to <stdfil.h> helpers.  Tagged fields, atomics,
-// unions, calls, returns and arithmetic tag math are not rewritten here.
+// updates, and constant +/- tag offsets via zmkptr) are rewritten to
+// <stdfil.h> helpers.  Tagged fields, atomics, unions, calls, returns and
+// non-constant/other arithmetic tag math are not rewritten here.
 package cppshgo
 
 import (
@@ -739,7 +740,11 @@ func minEditStart(g []editDraft) uint32 {
 // become pointer-typed storage (void *) if every use of the local is a
 // pointer cast, a comparison/tag test, or a tag-preserving update.  The tag
 // math is rewritten to the Fil-C <stdfil.h> helpers (zorptr, zandptr,
-// zxorptr) so the capability is never dropped.  Anything else (arithmetic,
+// zxorptr, zmkptr) so the capability is never dropped.  Constant tag updates
+// with + and - (for example `d += 1U << 4`) are rewritten to zmkptr on the
+// pointer-typed storage.  A compound `+=`/`-=` only rewrites when the local
+// also has a bitwise tag operation or a masked pointer cast, so a plain
+// `addr += 8` offset stays refused.  Anything else (non-constant arithmetic,
 // calls, returns, unknown masks, function boundaries) refuses the candidate.
 
 type byteRange struct {
@@ -758,6 +763,7 @@ const taggedHelpersPreamble = `#if defined(__PIZLONATOR_WAS_HERE__)
 static inline void *zorptr(void *ptr, unsigned long bits) { return (void *)((unsigned long)ptr | bits); }
 static inline void *zandptr(void *ptr, unsigned long bits) { return (void *)((unsigned long)ptr & bits); }
 static inline void *zxorptr(void *ptr, unsigned long bits) { return (void *)((unsigned long)ptr ^ bits); }
+static inline void *zmkptr(void *object, unsigned long address) { (void)object; return (void *)address; }
 #endif
 #endif
 `
@@ -959,6 +965,72 @@ func ptrSourceText(expr *sitter.Node, src []byte, pvars map[string]ptrVar) (stri
 	return name, true
 }
 
+// isTagConstTypeText reports whether a cast target names a scalar integer
+// type allowed inside a constant tag offset expression.
+func isTagConstTypeText(s string) bool {
+	t := normalizeTypeText(s)
+	switch t {
+	case "uintptr_t", "intptr_t", "quintptr", "qintptr", "uint64_t", "int64_t",
+		"quint64", "qint64", "size_t", "ssize_t", "quintptr_t", "qptrdiff",
+		"int8_t", "uint8_t", "int16_t", "uint16_t", "int32_t", "uint32_t",
+		"unsigned", "unsignedint", "unsignedlong", "unsignedlonglong",
+		"unsignedshort", "unsignedchar", "int", "long", "longlong",
+		"short", "char", "signedchar", "signed", "signedint", "ulong",
+		"uint", "ushort", "uchar", "bool":
+		return true
+	}
+	return false
+}
+
+// isTagConstExpr reports whether n is an integer constant expression made of
+// literals, integer casts, parentheses, unary + - ~, and arithmetic/bitwise
+// binary operators.  A plain identifier (a variable, parameter or field) is
+// not constant and is refused.
+func isTagConstExpr(n *sitter.Node, src []byte) bool {
+	n = unwrapParens(n)
+	if n == nil {
+		return false
+	}
+	switch n.Type() {
+	case "number_literal", "true", "false":
+		return true
+	case "unary_expression":
+		switch unaryOp(n, src) {
+		case "+", "-", "~":
+			return n.NamedChildCount() == 1 && isTagConstExpr(n.NamedChild(0), src)
+		}
+		return false
+	case "binary_expression":
+		switch binaryOp(n, src) {
+		case "+", "-", "*", "/", "%", "<<", ">>", "|", "&", "^":
+			return n.NamedChildCount() == 2 &&
+				isTagConstExpr(n.NamedChild(0), src) &&
+				isTagConstExpr(n.NamedChild(1), src)
+		}
+		return false
+	case "cast_expression":
+		ci, ok := parseCast(n, src)
+		if !ok || !isTagConstTypeText(nodeText(ci.typ, src)) {
+			return false
+		}
+		return isTagConstExpr(ci.value, src)
+	case "call_expression":
+		if ci, ok := parseIntCast(n, src); ok {
+			return isTagConstExpr(ci.value, src)
+		}
+		if n.NamedChildCount() == 2 {
+			fn, args := n.NamedChild(0), n.NamedChild(1)
+			name := strings.TrimSpace(nodeText(fn, src))
+			if args.Type() == "argument_list" && args.NamedChildCount() == 1 &&
+				isTagConstTypeText(name) {
+				return isTagConstExpr(args.NamedChild(0), src)
+			}
+		}
+		return false
+	}
+	return false
+}
+
 // renderTaggedValue rewrites a tagged pointer initializer/value expression.
 // It returns the replacement text, whether the value is a fresh pointer cast
 // (a real pointer write), whether tag math was used, and whether the form is
@@ -974,24 +1046,40 @@ func renderTaggedValue(n *sitter.Node, src []byte, pvars map[string]ptrVar, self
 	if e.Type() == "binary_expression" && e.NamedChildCount() == 2 {
 		left, right := e.NamedChild(0), e.NamedChild(1)
 		op := binaryOp(e, src)
+		type ptrSide struct {
+			text string
+			ok   bool
+			cast bool
+		}
+		tryPtr := func(x *sitter.Node) ptrSide {
+			ux := unwrapParens(x)
+			if ci, ok := parseIntCast(ux, src); ok {
+				if txt, ok2 := ptrSourceText(ci.value, src, pvars); ok2 {
+					return ptrSide{text: txt, ok: true, cast: true}
+				}
+			}
+			if selfName != "" && ux != nil && ux.Type() == "identifier" && nodeText(ux, src) == selfName {
+				return ptrSide{text: selfName, ok: true}
+			}
+			return ptrSide{}
+		}
+		if op == "+" || op == "-" {
+			// Constant tag offset on a pointer source: `(uintptr_t)p + N`
+			// (or `d + N` when selfName is the pointer-typed local).
+			// Rewritten to zmkptr so the pointer capability stays with
+			// the base object while the address gains the tag offset.
+			ps := tryPtr(left)
+			if !ps.ok {
+				return "", false, false, false
+			}
+			if (selfName != "" && exprHasIdent(right, src, selfName)) ||
+				exprUsesPointerVars(right, src, pvars) || !isTagConstExpr(right, src) {
+				return "", false, false, false
+			}
+			text := "zmkptr(" + ps.text + ", reinterpret_cast<unsigned long>(" + ps.text + ") " + op + " static_cast<unsigned long>(" + nodeText(right, src) + "))"
+			return text, ps.cast, true, true
+		}
 		if op == "|" || op == "&" || op == "^" {
-			type ptrSide struct {
-				text string
-				ok   bool
-				cast bool
-			}
-			tryPtr := func(x *sitter.Node) ptrSide {
-				ux := unwrapParens(x)
-				if ci, ok := parseIntCast(ux, src); ok {
-					if txt, ok2 := ptrSourceText(ci.value, src, pvars); ok2 {
-						return ptrSide{text: txt, ok: true, cast: true}
-					}
-				}
-				if selfName != "" && ux != nil && ux.Type() == "identifier" && nodeText(ux, src) == selfName {
-					return ptrSide{text: selfName, ok: true}
-				}
-				return ptrSide{}
-			}
 			ps := tryPtr(left)
 			var bits *sitter.Node
 			if ps.ok {
@@ -1161,6 +1249,21 @@ func planTaggedCandidate(c *ptrCandidate, body *sitter.Node, src []byte, pvars m
 				text := name + " = " + helper + "(" + name + ", static_cast<unsigned long>(" + nodeText(rhs, src) + "))"
 				drafts = append(drafts, editDraft{start: p.StartByte(), end: p.EndByte(), text: text})
 				hasTagged = true
+				handled = append(handled, byteRange{p.StartByte(), p.EndByte()})
+			case "+=", "-=":
+				// Constant tag arithmetic keeps the base pointer capability
+				// through zmkptr.  It is not itself a tag witness: a local
+				// with only `+= N` (plain pointer offset) stays refused
+				// unless another use masks or tags the value.
+				if exprHasIdent(rhs, src, name) || exprUsesPointerVars(rhs, src, pvars) || !isTagConstExpr(rhs, src) {
+					return nil
+				}
+				sign := "+"
+				if op == "-=" {
+					sign = "-"
+				}
+				text := name + " = zmkptr(" + name + ", reinterpret_cast<unsigned long>(" + name + ") " + sign + " static_cast<unsigned long>(" + nodeText(rhs, src) + "))"
+				drafts = append(drafts, editDraft{start: p.StartByte(), end: p.EndByte(), text: text})
 				handled = append(handled, byteRange{p.StartByte(), p.EndByte()})
 			default:
 				return nil

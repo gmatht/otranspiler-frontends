@@ -44,10 +44,13 @@ type FilcSite struct {
 }
 
 const (
-	filcKindPtrToInt       = "ptr-to-int"
-	filcKindIntToPtr       = "int-to-ptr"
-	filcKindTaggedField    = "tagged-int-field"
-	filcKindLocalRoundTrip = "local-roundtrip"
+	filcKindPtrToInt            = "ptr-to-int"
+	filcKindIntToPtr            = "int-to-ptr"
+	filcKindTaggedField         = "tagged-int-field"
+	filcKindLocalRoundTrip      = "local-roundtrip"
+	filcKindDirectExprRoundTrip = "direct-expr-roundtrip"
+	filcKindAlignmentRoundTrip  = "alignment-roundtrip"
+	filcKindFunctionBoundary    = "function-boundary"
 )
 
 type filcTypeClass int
@@ -1143,6 +1146,381 @@ func FilcScanFileTolerant(path, src string) ([]FilcSite, error) {
 	return filcScanParsed(path, src, false)
 }
 
+// ---------------------------------------------------------------------------
+// Semantic round-trip patterns (direct expression, alignment, function
+// boundary).  These mirror the pattern names in
+// harness/filc_pointer_roundtrip_scan.py so a row says what kind of
+// pointer -> integer -> pointer flow it is, not just which cast occurred.
+
+func (s *filcScanner) isPointerOrigin(v *sitter.Node) bool {
+	origin, _ := s.originOf(v)
+	return origin == "pointer"
+}
+
+// filcIntCastFeedsPointerCast checks whether ic's integer value flows into
+// pc through only parentheses, unary operators and binary arithmetic/mask
+// operators.  It returns whether that path exists and whether the integer
+// stage does alignment math: an add or subtract plus a mask (or `~`).  A
+// plain tag OR such as `quintptr(p) | 1` is not alignment math; like the
+// Python scanner it stays a direct-expr-roundtrip.
+func filcIntCastFeedsPointerCast(ic *sitter.Node, pc filcCast, src []byte) (bool, bool) {
+	node := ic
+	hasAddSub := false
+	hasMask := false
+	for {
+		p := node.Parent()
+		if p == nil {
+			return false, false
+		}
+		if filcSameNode(p, pc.node) {
+			if filcSameNode(node, pc.value) {
+				return true, hasAddSub && hasMask
+			}
+			if node.Type() == "argument_list" && node.NamedChildCount() == 1 &&
+				filcSameNode(node.NamedChild(0), pc.value) {
+				return true, hasAddSub && hasMask
+			}
+			return false, false
+		}
+		switch p.Type() {
+		case "parenthesized_expression":
+			if p.NamedChildCount() != 1 || !filcSameNode(p.NamedChild(0), node) {
+				return false, false
+			}
+		case "unary_expression":
+			if p.NamedChildCount() < 1 ||
+				!filcSameNode(p.NamedChild(int(p.NamedChildCount())-1), node) {
+				return false, false
+			}
+			if node.StartByte() >= p.StartByte() {
+				op := strings.TrimSpace(string(src[p.StartByte():node.StartByte()]))
+				if op == "~" {
+					hasMask = true
+				}
+			}
+		case "binary_expression":
+			if p.NamedChildCount() != 2 {
+				return false, false
+			}
+			left, right := p.NamedChild(0), p.NamedChild(1)
+			if !filcSameNode(left, node) && !filcSameNode(right, node) {
+				return false, false
+			}
+			if left.EndByte() <= right.StartByte() {
+				op := strings.TrimSpace(string(src[left.EndByte():right.StartByte()]))
+				switch op {
+				case "+", "-":
+					hasAddSub = true
+				case "&":
+					hasMask = true
+				}
+			}
+		case "argument_list":
+			// Functional cast / reinterpret_cast argument wrapper: the
+			// enclosing call must be the pointer cast itself.
+			if p.NamedChildCount() != 1 || p.Parent() == nil ||
+				!filcSameNode(p.NamedChild(0), node) {
+				return false, false
+			}
+		default:
+			return false, false
+		}
+		node = p
+	}
+}
+
+// scanDirectRoundTrips reports pointer -> pointer-sized integer -> pointer
+// flows inside one expression (not the simple `uintptr_t local` shape that
+// local-roundtrip covers).
+func (s *filcScanner) scanDirectRoundTrips(n *sitter.Node) {
+	if n == nil {
+		return
+	}
+	if pc, ok := filcParseCastNode(n, s.src); ok {
+		if filcIsPointerTypeText(nodeText(pc.typ, s.src)) {
+			var intCasts []filcCast
+			var findIntCasts func(*sitter.Node)
+			findIntCasts = func(x *sitter.Node) {
+				if x == nil {
+					return
+				}
+				if ic, ok := filcParseCastNode(x, s.src); ok &&
+					filcIsIntPtrTypeText(nodeText(ic.typ, s.src)) &&
+					s.isPointerOrigin(ic.value) {
+					intCasts = append(intCasts, ic)
+				}
+				for i := 0; i < int(x.NamedChildCount()); i++ {
+					findIntCasts(x.NamedChild(i))
+				}
+			}
+			findIntCasts(pc.value)
+			for _, ic := range intCasts {
+				okPath, hasMath := filcIntCastFeedsPointerCast(ic.node, pc, s.src)
+				if !okPath {
+					continue
+				}
+				kind := filcKindDirectExprRoundTrip
+				if hasMath {
+					kind = filcKindAlignmentRoundTrip
+				}
+				srcExpr := filcSanitize(filcNodeText(ic.value, s.src))
+				sourceKind := "expression"
+				via := "-"
+				if v := filcUnwrapParens(ic.value); v != nil && v.Type() == "identifier" {
+					via = filcNodeText(v, s.src)
+					if d, ok := s.lookupDecl(via, v); ok {
+						switch {
+						case d.ambiguous:
+							sourceKind = "ambiguous"
+						case d.field:
+							sourceKind = "field"
+						default:
+							sourceKind = "local"
+						}
+					} else {
+						sourceKind = "unknown-name"
+					}
+				}
+				ctx, target := s.castContext(pc.node)
+				target = filcSanitize(target)
+				if target == "" {
+					target = "-"
+				}
+				detail := fmt.Sprintf("form=%s type=%s expr=%q context=%s target=%s source=%q source_kind=%s via=%s origin=pointer confidence=certain math=%t",
+					pc.form, filcCompactType(nodeText(pc.typ, s.src)),
+					filcSanitize(filcNodeText(pc.node, s.src)), ctx, target,
+					srcExpr, sourceKind, via, hasMath)
+				s.addSite(pc.node, kind, detail)
+			}
+		}
+	}
+	for i := 0; i < int(n.NamedChildCount()); i++ {
+		s.scanDirectRoundTrips(n.NamedChild(i))
+	}
+}
+
+// filcFunctionDefName returns the declared function name of fn, if readable.
+func filcFunctionDefName(fn *sitter.Node, src []byte) string {
+	var fdecl *sitter.Node
+	for i := 0; i < int(fn.NamedChildCount()); i++ {
+		c := fn.NamedChild(i)
+		if c.Type() == "function_declarator" {
+			fdecl = c
+			break
+		}
+	}
+	if fdecl == nil {
+		return ""
+	}
+	for i := 0; i < int(fdecl.NamedChildCount()); i++ {
+		c := fdecl.NamedChild(i)
+		if c.Type() == "parameter_list" {
+			continue
+		}
+		if filcIsDeclaratorKind(c.Type()) {
+			names, _, isFunc := filcDeclaratorInfo(c, src)
+			if isFunc {
+				continue
+			}
+			if len(names) > 0 {
+				return names[0]
+			}
+		}
+	}
+	return ""
+}
+
+// filcFunctionReturnsIntPtr reports whether the declared return type of fn
+// is a pointer-sized integer type.
+func filcFunctionReturnsIntPtr(fn *sitter.Node, src []byte) bool {
+	var fdecl *sitter.Node
+	for i := 0; i < int(fn.NamedChildCount()); i++ {
+		c := fn.NamedChild(i)
+		if c.Type() == "function_declarator" {
+			fdecl = c
+			break
+		}
+	}
+	if fdecl == nil || fdecl.StartByte() <= fn.StartByte() {
+		return false
+	}
+	typeText := string(src[fn.StartByte():fdecl.StartByte()])
+	for _, w := range strings.FieldsFunc(typeText, func(r rune) bool {
+		return !(r == '_' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9')
+	}) {
+		if filcIsIntPtrTypeText(w) {
+			return true
+		}
+	}
+	return false
+}
+
+func filcFunctionBody(fn *sitter.Node) *sitter.Node {
+	for i := 0; i < int(fn.NamedChildCount()); i++ {
+		c := fn.NamedChild(i)
+		if c.Type() == "compound_statement" {
+			return c
+		}
+	}
+	return nil
+}
+
+// filcCollectReturnIntCasts finds `return (uintptr_t)p;` / `return
+// quintptr(p);` cast nodes in fn's own body (nested functions/lambdas are
+// skipped).
+func (s *filcScanner) filcCollectReturnIntCasts(fn *sitter.Node) []filcCast {
+	body := filcFunctionBody(fn)
+	if body == nil {
+		return nil
+	}
+	var out []filcCast
+	var walk func(*sitter.Node)
+	walk = func(n *sitter.Node) {
+		if n == nil {
+			return
+		}
+		if n != body && (n.Type() == "function_definition" || n.Type() == "lambda_expression") {
+			return
+		}
+		if n.Type() == "return_statement" && n.NamedChildCount() > 0 {
+			expr := filcUnwrapParens(n.NamedChild(0))
+			if ic, ok := filcParseCastNode(expr, s.src); ok &&
+				filcIsIntPtrTypeText(nodeText(ic.typ, s.src)) &&
+				s.isPointerOrigin(ic.value) {
+				out = append(out, ic)
+			}
+		}
+		for i := 0; i < int(n.NamedChildCount()); i++ {
+			walk(n.NamedChild(i))
+		}
+	}
+	walk(body)
+	return out
+}
+
+// filcEnclosingPointerCast returns the pointer cast around n (through
+// parentheses), or false when n is not directly cast to a pointer type.
+func filcEnclosingPointerCast(n *sitter.Node, src []byte) (filcCast, bool) {
+	top := n
+	for {
+		p := top.Parent()
+		if p != nil && p.Type() == "parenthesized_expression" && p.NamedChildCount() == 1 &&
+			filcSameNode(p.NamedChild(0), top) {
+			top = p
+			continue
+		}
+		break
+	}
+	p := top.Parent()
+	if p == nil {
+		return filcCast{}, false
+	}
+	if p.Type() == "argument_list" && p.NamedChildCount() == 1 && p.Parent() != nil {
+		ci, ok := filcParseCastNode(p.Parent(), src)
+		if !ok || !filcSameNode(ci.value, p.NamedChild(0)) {
+			return filcCast{}, false
+		}
+		if !filcIsPointerTypeText(nodeText(ci.typ, src)) {
+			return filcCast{}, false
+		}
+		return ci, true
+	}
+	ci, ok := filcParseCastNode(p, src)
+	if !ok || !filcSameNode(ci.value, top) {
+		return filcCast{}, false
+	}
+	if !filcIsPointerTypeText(nodeText(ci.typ, src)) {
+		return filcCast{}, false
+	}
+	return ci, true
+}
+
+// scanFunctionBoundaries reports functions that return a pointer cast to a
+// pointer-sized integer and call sites that cast that function's result back
+// to a pointer (same file only, conservative).
+func (s *filcScanner) scanFunctionBoundaries(root *sitter.Node) {
+	type funcInfo struct {
+		defs    int
+		retType bool
+		casts   []filcCast
+	}
+	infos := map[string]*funcInfo{}
+	var walkDefs func(*sitter.Node)
+	walkDefs = func(n *sitter.Node) {
+		if n == nil {
+			return
+		}
+		if n.Type() == "function_definition" {
+			name := filcFunctionDefName(n, s.src)
+			if name != "" {
+				info := infos[name]
+				if info == nil {
+					info = &funcInfo{}
+					infos[name] = info
+				}
+				info.defs++
+				if filcFunctionReturnsIntPtr(n, s.src) {
+					info.retType = true
+					info.casts = append(info.casts, s.filcCollectReturnIntCasts(n)...)
+				}
+			}
+		}
+		for i := 0; i < int(n.NamedChildCount()); i++ {
+			walkDefs(n.NamedChild(i))
+		}
+	}
+	walkDefs(root)
+
+	tracked := map[string]*funcInfo{}
+	for name, info := range infos {
+		if info.defs == 1 && info.retType && len(info.casts) > 0 {
+			tracked[name] = info
+			for _, ic := range info.casts {
+				srcExpr := filcSanitize(filcNodeText(ic.value, s.src))
+				detail := fmt.Sprintf("form=%s type=%s expr=%q context=return func=%s source=%q origin=pointer confidence=certain",
+					ic.form, filcCompactType(nodeText(ic.typ, s.src)),
+					filcSanitize(filcNodeText(ic.node, s.src)), name, srcExpr)
+				s.addSite(ic.node, filcKindFunctionBoundary, detail)
+			}
+		}
+	}
+	if len(tracked) == 0 {
+		return
+	}
+
+	var walkCalls func(*sitter.Node)
+	walkCalls = func(n *sitter.Node) {
+		if n == nil {
+			return
+		}
+		if n.Type() == "call_expression" && n.NamedChildCount() == 2 {
+			fn := n.NamedChild(0)
+			if fn != nil && fn.Type() == "identifier" {
+				name := filcNodeText(fn, s.src)
+				if _, ok := tracked[name]; ok {
+					if pc, ok := filcEnclosingPointerCast(n, s.src); ok {
+						ctx, target := s.castContext(pc.node)
+						target = filcSanitize(target)
+						if target == "" {
+							target = "-"
+						}
+						callText := filcSanitize(filcNodeText(n, s.src))
+						detail := fmt.Sprintf("form=%s type=%s expr=%q context=%s target=%s source=%q via=%s func=%s origin=pointer confidence=certain",
+							pc.form, filcCompactType(nodeText(pc.typ, s.src)),
+							filcSanitize(filcNodeText(pc.node, s.src)), ctx, target,
+							callText, name, name)
+						s.addSite(pc.node, filcKindFunctionBoundary, detail)
+					}
+				}
+			}
+		}
+		for i := 0; i < int(n.NamedChildCount()); i++ {
+			walkCalls(n.NamedChild(i))
+		}
+	}
+	walkCalls(root)
+}
+
 func filcScanParsed(path, src string, strict bool) ([]FilcSite, error) {
 	parser := sitter.NewParser()
 	parser.SetLanguage(cpp.GetLanguage())
@@ -1167,6 +1545,8 @@ func filcScanParsed(path, src string, strict bool) ([]FilcSite, error) {
 	sc.scanCasts(root)
 	sc.scanFields(root)
 	sc.scanRoundTrips(root)
+	sc.scanDirectRoundTrips(root)
+	sc.scanFunctionBoundaries(root)
 	sort.SliceStable(sc.sites, func(i, j int) bool {
 		a, b := sc.sites[i], sc.sites[j]
 		if a.Line != b.Line {

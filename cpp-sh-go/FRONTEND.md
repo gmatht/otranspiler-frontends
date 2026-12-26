@@ -121,9 +121,11 @@ Supported local forms: `quintptr`/`uintptr_t` etc. initialized or assigned from
 a pointer cast, optionally `|`, `&` or `^` with tag bits; pointer casts after
 an `&` mask; tag tests in comparisons (`==`, `!=`, `<`, `>`, `<=`, `>=`),
 conditions, `!`, `&&`, `||`; `|=`, `&=`, `^=` compound updates of the tag;
-and null checks (`!d`, `d == nullptr`, `d == 0`). The pointer source must be a
-pointer-typed local or parameter in the same function. A const-pointee source
-is wrapped with `const_cast<void *>(static_cast<const void *>(p))`.
+constant `+`/`-` tag offsets (`d = (uintptr_t)p + N`, `d += N`, `d -= N`,
+rewritten to `zmkptr`); and null checks (`!d`, `d == nullptr`, `d == 0`). The
+pointer source must be a pointer-typed local or parameter in the same
+function. A const-pointee source is wrapped with
+`const_cast<void *>(static_cast<const void *>(p))`.
 
 When any helper is used, the emitter adds one preamble at the file top:
 `#include <stdfil.h>` under `__PIZLONATOR_WAS_HERE__`, and guarded fallback
@@ -131,13 +133,14 @@ inline helpers for non-Fil-C compilers (so the emitted source still compiles
 with a host C++ compiler for review).
 
 Refused (source stays byte-for-byte unchanged): candidate variables used in
-arithmetic, calls, returns, comparisons with non-null integers, integer copies,
-or masks that mention another pointer local; tag-sentinel locals that never
-receive a real pointer (for example `quintptr d = 0; d |= 1;`); fields,
-atomics, unions, arrays, and lambdas. Tag math with `+`/`-` (for example
-the `QReadWriteLock` reader-count updates), tagged pointer fields such as
-`QTaggedPointer::d`/`QVariant::Private`, and cross-function tag flows are
-still manual. Preprocessor branches and statement macros need
+non-constant arithmetic, calls, returns, comparisons with non-null integers,
+integer copies, or masks that mention another pointer local; `+`/`-` offsets
+that are named constants or mention a pointer local; tag-sentinel locals that
+never receive a real pointer (for example `quintptr d = 0; d |= 1;`); fields,
+atomics, unions, arrays, and lambdas. Named-constant tag math (for example
+`StateLockedForRead` in the `QReadWriteLock` reader-count updates), tagged
+pointer fields such as `QTaggedPointer::d`/`QVariant::Private`, and
+cross-function tag flows are still manual. Preprocessor branches and statement macros need
 `--preprocess`. Code: `emit.go`; tests: `emit_test.go` (`go test .`).
 
 ## Fil-C unsafe-idiom scanner
@@ -146,12 +149,18 @@ still manual. Preprocessor branches and statement macros need
 [--cpp-flag=FLAG]...] [--scan-tolerant] [--scan-3rdparty]
 <file-or-dir>...` uses tree-sitter-cpp to scan C/C++ files or directories
 for Fil-C unsafe idioms: pointer-to-integer casts, integer-to-pointer
-casts, tagged integer fields (including atomics), and local pointer round
-trips. It writes TSV rows `file<TAB>line<TAB>kind<TAB>detail` to stdout
-and exits non-zero if a file fails to parse. `--scan-tolerant` accepts a
-tree-sitter partial parse (needed for Qt macro-expanded grammar gaps);
-`--scan-3rdparty` includes `3rdparty` directories. Code: `filc_scan.go`;
-tests: `filc_scan_test.go`.
+casts, tagged integer fields (including atomics), local pointer round
+trips, and the semantic round-trip kinds `direct-expr-roundtrip` (one
+expression casts a pointer to a pointer-sized integer and back),
+`alignment-roundtrip` (the same with add/sub plus mask math on the integer
+stage), and `function-boundary` (a function returns a pointer cast to a
+pointer-sized integer and a same-file caller casts the result back to a
+pointer). Cross-file flows and overloaded or ambiguous function names are
+not reported. It writes TSV rows `file<TAB>line<TAB>kind<TAB>detail` to
+stdout and exits non-zero if a file fails to parse. `--scan-tolerant`
+accepts a tree-sitter partial parse (needed for Qt macro-expanded grammar
+gaps); `--scan-3rdparty` includes `3rdparty` directories. Code:
+`filc_scan.go`; tests: `filc_scan_test.go`.
 
 ## Gate
 

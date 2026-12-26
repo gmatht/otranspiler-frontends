@@ -313,3 +313,164 @@ func TestEmitCppTaggedCstyleAndStaticCast(t *testing.T) {
 		t.Errorf("missing static_cast masked pointer rewrite:\n%s", out)
 	}
 }
+
+func TestEmitCppTaggedAddTagInit(t *testing.T) {
+	src := `void f(int *p) {
+    uintptr_t d = reinterpret_cast<uintptr_t>(p) + (uintptr_t(1u) << 4);
+    int *q = reinterpret_cast<int *>(d & ~uintptr_t(16u));
+    *q = 1;
+}
+`
+	out := mustEmit(t, src)
+	if !strings.Contains(out, "#include <stdfil.h>") {
+		t.Errorf("missing stdfil include:\n%s", out)
+	}
+	if !strings.Contains(out, "void * d = zmkptr(p, reinterpret_cast<unsigned long>(p) + static_cast<unsigned long>((uintptr_t(1u) << 4)));") {
+		t.Errorf("missing zmkptr init rewrite:\n%s", out)
+	}
+	if !strings.Contains(out, "reinterpret_cast<int *>(zandptr(d, static_cast<unsigned long>(~uintptr_t(16u))))") {
+		t.Errorf("missing masked pointer rewrite:\n%s", out)
+	}
+}
+
+func TestEmitCppTaggedCompoundAddSub(t *testing.T) {
+	src := `void g(int *p, bool flag) {
+    quintptr d = quintptr(p);
+    d += 1u << 4;
+    d -= 1u << 4;
+    int *q = reinterpret_cast<int *>(d & ~quintptr(3u));
+    *q = 1;
+}
+`
+	out := mustEmit(t, src)
+	for _, want := range []string{
+		"void * d = p;",
+		"d = zmkptr(d, reinterpret_cast<unsigned long>(d) + static_cast<unsigned long>(1u << 4));",
+		"d = zmkptr(d, reinterpret_cast<unsigned long>(d) - static_cast<unsigned long>(1u << 4));",
+		"reinterpret_cast<int *>(zandptr(d, static_cast<unsigned long>(~quintptr(3u))))",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+}
+
+func TestEmitCppTaggedArithSelfAssign(t *testing.T) {
+	src := `void f(int *p) {
+    uintptr_t d = reinterpret_cast<uintptr_t>(p) | 1u;
+    d = d + 2u;
+    int *q = reinterpret_cast<int *>(d & ~uintptr_t(3u));
+    (void)q;
+}
+`
+	out := mustEmit(t, src)
+	if !strings.Contains(out, "void * d = zorptr(p, static_cast<unsigned long>(1u));") {
+		t.Errorf("missing tagged init rewrite:\n%s", out)
+	}
+	if !strings.Contains(out, "d = zmkptr(d, reinterpret_cast<unsigned long>(d) + static_cast<unsigned long>(2u));") {
+		t.Errorf("missing zmkptr self-assign rewrite:\n%s", out)
+	}
+}
+
+func TestEmitCppTaggedArithConstPointerSource(t *testing.T) {
+	src := `void h(const int *p) {
+    uintptr_t d = reinterpret_cast<uintptr_t>(p) - 4u;
+    const int *q = reinterpret_cast<const int *>(d & ~uintptr_t(3u));
+    (void)q;
+}
+`
+	out := mustEmit(t, src)
+	base := "const_cast<void *>(static_cast<const void *>(p))"
+	want := "void * d = zmkptr(" + base + ", reinterpret_cast<unsigned long>(" + base + ") - static_cast<unsigned long>(4u));"
+	if !strings.Contains(out, want) {
+		t.Errorf("missing const-wrapped zmkptr rewrite %q in:\n%s", want, out)
+	}
+}
+
+func TestEmitCppTaggedArithRefusals(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+	}{
+		{"non-constant-offset", `void f(int *p, int tag) {
+    uintptr_t d = reinterpret_cast<uintptr_t>(p) + tag;
+    int *q = reinterpret_cast<int *>(d & ~uintptr_t(3u));
+    (void)q;
+}
+`},
+		{"non-constant-compound", `void f(int *p, int tag) {
+    uintptr_t d = reinterpret_cast<uintptr_t>(p) | 1u;
+    d -= tag;
+    int *q = reinterpret_cast<int *>(d & ~uintptr_t(3u));
+    (void)q;
+}
+`},
+		{"other-arithmetic", `void f(int *p) {
+    uintptr_t d = reinterpret_cast<uintptr_t>(p) | 1u;
+    d *= 2u;
+    int *q = reinterpret_cast<int *>(d & ~uintptr_t(3u));
+    (void)q;
+}
+`},
+		{"offset-not-pointer-source", `void f(int *p, int *q) {
+    uintptr_t d = reinterpret_cast<uintptr_t>(p) + reinterpret_cast<uintptr_t>(q);
+    int *r = reinterpret_cast<int *>(d & ~uintptr_t(3u));
+    (void)r;
+}
+`},
+		{"offset-mentions-pointer", `void f(int *p, int *q) {
+    uintptr_t d = reinterpret_cast<uintptr_t>(p) + (reinterpret_cast<uintptr_t>(q) & 3u);
+    int *r = reinterpret_cast<int *>(d & ~uintptr_t(3u));
+    (void)r;
+}
+`},
+		{"plain-offset-no-tag", `void f(int *p) {
+    uintptr_t addr = (uintptr_t) p;
+    addr += 8;
+    int *q = (int *) addr;
+    (void) q;
+}
+`},
+	}
+	for _, tc := range cases {
+		out := mustEmit(t, tc.src)
+		if out != tc.src {
+			t.Errorf("%s: expected unchanged source, got:\n%s", tc.name, out)
+		}
+	}
+}
+
+func TestEmitCppTaggedAddNoMask(t *testing.T) {
+	src := `void f(int *p) {
+    uintptr_t addr = (uintptr_t) p + 8u;
+    int *q = (int *) addr;
+    (void) q;
+}
+`
+	out := mustEmit(t, src)
+	if !strings.Contains(out, "void * addr = zmkptr(p, reinterpret_cast<unsigned long>(p) + static_cast<unsigned long>(8u));") {
+		t.Errorf("missing zmkptr add rewrite:\n%s", out)
+	}
+	if !strings.Contains(out, "int *q = (int *) addr;") {
+		t.Errorf("pointer cast use changed unexpectedly:\n%s", out)
+	}
+}
+
+func TestEmitCppTaggedArithPreambleOnce(t *testing.T) {
+	src := `void f(int *p) {
+    uintptr_t d = reinterpret_cast<uintptr_t>(p) + 8u;
+    int *q = reinterpret_cast<int *>(d & ~uintptr_t(7u));
+    (void)q;
+}
+`
+	out := mustEmit(t, src)
+	if n := strings.Count(out, "FILC_EMIT_PTR_HELPERS"); n != 2 {
+		t.Errorf("expected one guarded preamble (guard name twice), got %d:\n%s", n, out)
+	}
+	if n := strings.Count(out, "static inline void *zmkptr("); n != 1 {
+		t.Errorf("expected exactly one zmkptr fallback, got %d:\n%s", n, out)
+	}
+	if !strings.Contains(out, "#include <stdfil.h>") {
+		t.Errorf("missing stdfil include:\n%s", out)
+	}
+}
