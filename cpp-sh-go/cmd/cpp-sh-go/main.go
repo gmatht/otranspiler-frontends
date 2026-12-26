@@ -14,14 +14,31 @@ func main() {
 	args := os.Args[1:]
 	var file string
 	parseOnly := false
+	emitCpp := false
+	filcScan := false
+	scan3rdparty := false
+	scanTolerant := false
 	preprocess := false
 	compiler := ""
 	var cppFlags []string
+	var positionals []string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
 		case a == "--parse":
 			parseOnly = true
+			continue
+		case a == "--emit-cpp" || a == "--emit":
+			emitCpp = true
+			continue
+		case a == "--filc-scan":
+			filcScan = true
+			continue
+		case a == "--scan-3rdparty":
+			scan3rdparty = true
+			continue
+		case a == "--scan-tolerant":
+			scanTolerant = true
 			continue
 		case a == "--preprocess":
 			preprocess = true
@@ -39,15 +56,48 @@ func main() {
 			continue
 		}
 		file = a
+		positionals = append(positionals, a)
+	}
+	if filcScan {
+		if len(positionals) == 0 {
+			fmt.Fprintln(os.Stderr, "usage: cpp-sh-go --filc-scan [--preprocess [--compiler CXX] [--cpp-flag=FLAG]...] [--scan-3rdparty] [--scan-tolerant] <file-or-dir>...")
+			os.Exit(2)
+		}
+		sites, errs := cppshgo.FilcScanPaths(positionals, preprocess, compiler, cppFlags, scan3rdparty, scanTolerant)
+		if err := cppshgo.FilcWriteTSV(os.Stdout, sites); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+		for _, err := range errs {
+			fmt.Fprintln(os.Stderr, "filc-scan:", err)
+		}
+		if len(errs) > 0 {
+			os.Exit(1)
+		}
+		return
 	}
 	if file == "" {
-		fmt.Fprintln(os.Stderr, "usage: cpp-sh-go --parse [--preprocess [--compiler CXX] [--cpp-flag=FLAG]...] <file.cc> | --shir <file.cc> [--raw]")
+		fmt.Fprintln(os.Stderr, "usage: cpp-sh-go --parse [--preprocess [--compiler CXX] [--cpp-flag=FLAG]...] <file.cc> | --emit-cpp [--preprocess [--compiler CXX] [--cpp-flag=FLAG]...] <file.cc> | --filc-scan [--preprocess [--compiler CXX] [--cpp-flag=FLAG]...] [--scan-3rdparty] <file-or-dir>... | --shir <file.cc> [--raw]")
 		os.Exit(2)
 	}
 	src, err := os.ReadFile(file)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
+	}
+	if emitCpp {
+		var out string
+		if preprocess {
+			out, err = cppshgo.EmitCppPreprocessed(file, compiler, cppFlags)
+		} else {
+			out, err = cppshgo.EmitCpp(string(src))
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err.Error())
+			os.Exit(1)
+		}
+		os.Stdout.WriteString(out)
+		return
 	}
 	if parseOnly {
 		if preprocess {

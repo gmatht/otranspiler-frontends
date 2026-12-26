@@ -26,7 +26,7 @@ build:
 	# produced transient "frontend emit" FAILs — a rebuild mid-exec made
 	# the other gate's binary vanish/partial). An up-to-date binary is
 	# never touched; concurrent builds are atomic (last one wins).
-	@if [ ! -x cpp-sh-go ] || find cmd main.go go.mod -newer cpp-sh-go 2>/dev/null | grep -q .; then \
+	@if [ ! -x cpp-sh-go ] || find cmd main.go parser.go preprocess.go emit.go filc_scan.go go.mod -newer cpp-sh-go 2>/dev/null | grep -q .; then \
 	  echo "  building cpp-sh-go…"; \
 	  $(GO) build -o cpp-sh-go.new.$$ ./cmd/cpp-sh-go \
 	    && mv -f cpp-sh-go.new.$$ cpp-sh-go \
