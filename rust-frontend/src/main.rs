@@ -79,12 +79,24 @@ fn refuse(msg: &str, span: proc_macro2::Span) -> ! {
     LAST_REFUSE.with(|r| *r.borrow_mut() = Some(msg.to_string()));
     if !VERIFY_SILENCE.load(std::sync::atomic::Ordering::Relaxed) {
         let loc = span.start();
-        eprintln!("unsupported Rust: {msg} (line {})", loc.line);
+        let end = span.end();
+        let mut line = format!("unsupported Rust: {msg} (line {}:{}", loc.line, loc.column);
+        if loc.line != end.line || loc.column != end.column {
+            line.push_str(&format!("-{}:{}", end.line, end.column));
+        }
+        line.push(')');
+        if let Some(src) = span.source_text() {
+            let snippet: String = src.chars().take(80).collect();
+            if !snippet.is_empty() {
+                line.push_str(&format!(" : `{snippet}`"));
+            }
+        }
+        eprintln!("{line}");
     }
     // panic_any with a &str payload — a formatted `panic!("{MARK}")`
     // payload does NOT downcast to &str/String on this toolchain (it
-    // surfaced as `Any { .. }`, so every refusal was misclassified as
-    // a bug-panic and re-raised instead of dropping the linked item).
+    // surfaced as `Any { .. }`, so every refusal was misclassified as a
+    // bug-panic and re-raised instead of dropping the linked item).
     std::panic::panic_any(REFUSE_MARK);
 }
 
@@ -139,6 +151,55 @@ fn arith_num(v: i64) -> Value {
     json!({"type": "Num", "value": v})
 }
 
+fn arith_cast_int64(v: i64) -> Value {
+    arith_value(json!({"type": "Cast", "ty": json!({"kind": "Int64"}), "arg": json!({"type": "Num", "value": v})}))
+}
+
+fn arith_cast_uint64(v: i64) -> Value {
+    arith_value(json!({"type": "Cast", "ty": json!({"kind": "UInt64"}), "arg": json!({"type": "Num", "value": v})}))
+}
+
+/// Wrap every Num leaf in an Arith VALUE's tree in Cast(Int64, ...) so the
+/// expression evaluates in the BigInt domain (no Number/BigInt mixing) while
+/// keeping the result unwrapped (overflow info preserved).
+fn wrap_nums_cast_int64(v: Value) -> Value {
+    match v {
+        Value::Object(map) => {
+            if map.get("type").and_then(|x| x.as_str()) == Some("Num") {
+                let n = map.get("value").cloned().unwrap_or(json!(0));
+                json!({"type": "Cast", "ty": json!({"kind": "Int64"}), "arg": json!({"type": "Num", "value": n})})
+            } else {
+                let mut newmap = serde_json::Map::new();
+                for (k, val) in map {
+                    newmap.insert(k, wrap_nums_cast_int64(val));
+                }
+                Value::Object(newmap)
+            }
+        }
+        Value::Array(arr) => Value::Array(arr.into_iter().map(wrap_nums_cast_int64).collect()),
+        other => other,
+    }
+}
+
+fn wrap_nums_cast_uint64(v: Value) -> Value {
+    match v {
+        Value::Object(map) => {
+            if map.get("type").and_then(|x| x.as_str()) == Some("Num") {
+                let n = map.get("value").cloned().unwrap_or(json!(0));
+                json!({"type": "Cast", "ty": json!({"kind": "UInt64"}), "arg": json!({"type": "Num", "value": n})})
+            } else {
+                let mut newmap = serde_json::Map::new();
+                for (k, val) in map {
+                    newmap.insert(k, wrap_nums_cast_uint64(val));
+                }
+                Value::Object(newmap)
+            }
+        }
+        Value::Array(arr) => Value::Array(arr.into_iter().map(wrap_nums_cast_uint64).collect()),
+        other => other,
+    }
+}
+
 fn arith_var(name: &str) -> Value {
     json!({"name": name, "type": "Var"})
 }
@@ -155,7 +216,9 @@ fn arith_bin(op: &str, lhs: Value, rhs: Value) -> Value {
 /// a method's Rust semantics must map onto the exact JS the core renders.
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum Ty {
-    Int,
+    /// an integer; `Some((bits, signed))` when a width is known (from a
+    /// type annotation), `None` for the default (64-bit signed) model.
+    Int(Option<(u8, bool)>),
     Str,
     /// a BYTE SLICE (`&[u8]` from `str::as_bytes()`, a `b"…"` literal, or
     /// a range view of either). Its store value is a JS string whose CODE
@@ -252,8 +315,16 @@ fn ty_from_type(t: &syn::Type, cx: &Cx) -> Ty {
                 return Ty::Opt(elem.unwrap_or(Box::new(Ty::Unknown)));
             }
             match seg.ident.to_string().as_str() {
-                "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32"
-                | "u64" | "u128" | "usize" => Ty::Int,
+                "i8" => Ty::Int(Some((8, true))),
+                "i16" => Ty::Int(Some((16, true))),
+                "i32" => Ty::Int(Some((32, true))),
+                "i64" | "isize" => Ty::Int(Some((64, true))),
+                "i128" => Ty::Int(Some((128, true))),
+                "u8" => Ty::Int(Some((8, false))),
+                "u16" => Ty::Int(Some((16, false))),
+                "u32" | "usize" => Ty::Int(Some((32, false))),
+                "u64" => Ty::Int(Some((64, false))),
+                "u128" => Ty::Int(Some((128, false))),
                 "str" | "String" | "Cow" => Ty::Str,
                 "bool" => Ty::Bool,
                 "AtomicBool" => Ty::AtomicBool,
@@ -342,7 +413,7 @@ fn is_default_call(e: &syn::Expr) -> bool {
 /// the common hand-written case.
 fn default_value(ty: &Ty) -> Option<Value> {
     match ty {
-        Ty::Int | Ty::AtomicInt => Some(str_lit("0")),
+        Ty::Int(_) | Ty::AtomicInt => Some(str_lit("0")),
         Ty::Str => Some(str_lit("")),
         Ty::Bool | Ty::AtomicBool => Some(json!({"type": "Bool", "value": false})),
         Ty::Arr(..) => Some(json!({"type": "Array", "elements": []})),
@@ -2480,6 +2551,24 @@ fn main_inner() {
         stage_t("emission done");
     }
 
+    // Populate var_types from cx.vars for sized 32/64-bit ints only.
+    // (8/16/128-bit and None stay untyped so the core keeps its own
+    // analysis for them.)
+    let mut var_types = Vec::new();
+    for (name, ty) in cx.vars.borrow().iter() {
+        if let Ty::Int(Some((b, sg))) = ty {
+            if *b == 32 || *b == 64 {
+                let kind = match (*b, *sg) {
+                    (32, true) => "Int32",
+                    (64, true) => "Int64",
+                    (32, false) => "UInt32",
+                    (64, false) => "UInt64",
+                    _ => continue,
+                };
+                var_types.push(json!({"name": name, "type": {"kind": kind}}));
+            }
+        }
+    }
     let prog = json!({
         "contract_version": 1,
         "imports": [],
@@ -2491,7 +2580,7 @@ fn main_inner() {
         "var_const": [],
         "var_lengths": [],
         "var_lifetimes": [],
-        "var_types": [],
+        "var_types": var_types,
     });
     cache_own_verdict(true);
     println!("{}", serde_json::to_string(&prog).unwrap());
@@ -2745,7 +2834,7 @@ fn plan_slice_from_value(
             "func": "arrayLen", "purity": "PureCpu", "type": "Call"
         }),
     ));
-    cx.vars.borrow_mut().insert(len_name.clone(), Ty::Int);
+    cx.vars.borrow_mut().insert(len_name.clone(), Ty::Int(None));
     let fixed = match rest_pos {
         None => n,
         Some(_) => n - 1,
@@ -2861,7 +2950,7 @@ fn plan_tuple_from_value(
             "func": "arrayLen", "purity": "PureCpu", "type": "Call"
         }),
     ));
-    cx.vars.borrow_mut().insert(len_name.clone(), Ty::Int);
+    cx.vars.borrow_mut().insert(len_name.clone(), Ty::Int(None));
     parts.push(format!("${len_name} -eq {n}"));
 
     for (j, p) in tp.elems.iter().enumerate() {
@@ -3745,6 +3834,15 @@ fn plan_payload_pat(
 /// whether the slot holds a payload (and picks the String()ing
 /// `arrayIndex`, which joins a payload to "tag,f0").
 fn refine_arr_ann(ty: Ty, local: &syn::Local, cx: &Cx) -> Ty {
+    // Preserve integer width from a type annotation so checked/saturating/
+    // wrapping ops on `let x: i32 = ...` use the declared width.
+    if matches!(ty, Ty::Int(None)) {
+        if let syn::Pat::Type(pt) = &local.pat {
+            if let Ty::Int(Some(_)) = ty_from_type(&pt.ty, cx) {
+                return ty_from_type(&pt.ty, cx);
+            }
+        }
+    }
     let elem_unknown = match &ty {
         Ty::Arr(elem, _) => match elem {
             None => true,
@@ -3979,7 +4077,7 @@ fn lower_local(local: &syn::Local, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) -
         let mut ctr = cx.tmp.borrow_mut();
         let ast = hoisted_arith(&init.expr, cx, out, &mut ctr);
         drop(ctr);
-        cx.vars.borrow_mut().insert(name.clone(), Ty::Int);
+        cx.vars.borrow_mut().insert(name.clone(), Ty::Int(None));
         return Some(assign_stmt(&name, arith_value(ast)));
     }
     // An ARRAY-BACKED value stores through setArray — including an
@@ -4047,8 +4145,8 @@ fn trim_matches_closure_chars(e: &syn::Expr) -> Option<String> {
 fn infer_ty(e: &syn::Expr, cx: &Cx) -> Ty {
     match e {
         syn::Expr::Lit(l) => match &l.lit {
-            syn::Lit::Int(_) => Ty::Int,
-            syn::Lit::Byte(_) => Ty::Int,
+            syn::Lit::Int(_) => Ty::Int(None),
+            syn::Lit::Byte(_) => Ty::Int(None),
             syn::Lit::Str(_) => Ty::Str,
             syn::Lit::ByteStr(_) => Ty::Bytes,
             syn::Lit::Bool(_) => Ty::Bool,
@@ -4114,7 +4212,7 @@ fn infer_ty(e: &syn::Expr, cx: &Cx) -> Ty {
                 {
                     Ty::Bool
                 }
-                _ => Ty::Int,
+                _ => Ty::Int(None),
             }
         }
         syn::Expr::Paren(p) => infer_ty(&p.expr, cx),
@@ -4133,6 +4231,8 @@ fn infer_ty(e: &syn::Expr, cx: &Cx) -> Ty {
         syn::Expr::Unary(u) if matches!(u.op, syn::UnOp::Deref(_)) => {
             infer_ty(&u.expr, cx)
         }
+        // unary minus on an integer-valued operand stays an int
+        syn::Expr::Unary(u) if matches!(u.op, syn::UnOp::Neg(_)) => Ty::Int(None),
         // `!b` on a PROVEN bool is a bool (the value lowering already
         // renders it as a test call). Rust's `!` is ALSO integer bitwise
         // NOT, so an unproven operand stays Unknown — the proof must
@@ -4163,7 +4263,7 @@ fn infer_ty(e: &syn::Expr, cx: &Cx) -> Ty {
             Ty::Bytes => {
                 match &*ix.index {
                     syn::Expr::Range(_) => Ty::Bytes,
-                    _ => Ty::Int,
+                    _ => Ty::Int(None),
                 }
             }
             _ => Ty::Unknown,
@@ -4379,7 +4479,7 @@ fn infer_ty(e: &syn::Expr, cx: &Cx) -> Ty {
             // `SRC.iter()...count()` — an integer count of the kept
             // elements (filters included), not a collected array.
             if let Some((_src, _steps)) = parse_count_chain(e, cx) {
-                return Ty::Int;
+                return Ty::Int(None);
             }
             // `CELL.with(|p| …)` — the accessor's VALUE is the body's value
             // (local_with_body already substituted the parameter with the
@@ -4474,17 +4574,17 @@ fn infer_ty(e: &syn::Expr, cx: &Cx) -> Ty {
                 // operate on bytes keep the byte type.
                 "as_bytes" if matches!(rty, Ty::Str | Ty::Bytes | Ty::Unknown) => Ty::Bytes,
                 "as_slice" if matches!(rty, Ty::Bytes) => Ty::Bytes,
-                "len" if matches!(rty, Ty::Bytes) => Ty::Int,
+                "len" if matches!(rty, Ty::Bytes) => Ty::Int(None),
                 "starts_with" | "ends_with" | "contains"
                     if matches!(rty, Ty::Bytes) =>
                 {
                     Ty::Bool
                 }
                 "find" | "rfind" if matches!(rty, Ty::Bytes) => {
-                    Ty::Opt(Box::new(Ty::Int))
+                    Ty::Opt(Box::new(Ty::Int(None)))
                 }
                 "to_vec" if matches!(rty, Ty::Bytes) => {
-                    Ty::Arr(Some(Box::new(Ty::Int)), None)
+                    Ty::Arr(Some(Box::new(Ty::Int(None))), None)
                 }
                 // `.first()` — `Option<&T>`. The value lowering answers
                 // it exactly as the option layer models it: a SCALAR
@@ -4528,7 +4628,7 @@ fn infer_ty(e: &syn::Expr, cx: &Cx) -> Ty {
                 }
                 // int to_string → Str (the decimal-text result), so a
                 // `let s = i.to_string()` local carries Str downstream
-                "to_string" if matches!(rty, Ty::Int) => Ty::Str,
+                "to_string" if matches!(rty, Ty::Int(_)) => Ty::Str,
                 // `contains` answers bool on EVERY receiver Rust offers it
                 // for (String/&str, Vec, HashSet, BTreeSet, slice), so an
                 // UNPROVEN receiver still proves the RESULT bool — the
@@ -4554,13 +4654,40 @@ fn infer_ty(e: &syn::Expr, cx: &Cx) -> Ty {
                 // at the CONDITION (the hoist needs a Bool to compare
                 // against), even though the value itself lowers.
                 "any" | "all" if matches!(rty, Ty::Arr(..)) => Ty::Bool,
-                "count" if matches!(rty, Ty::Arr(..)) => Ty::Int,
+                "count" if matches!(rty, Ty::Arr(..)) => Ty::Int(None),
+                "checked_add" | "checked_sub" | "checked_mul" | "checked_div"
+                | "checked_rem" | "checked_neg" | "checked_shl" | "checked_shr"
+                    if matches!(rty, Ty::Int(_)) => Ty::Opt(Box::new(Ty::Int(None))),
+                "saturating_add" | "saturating_sub" | "saturating_mul" | "saturating_div"
+                | "saturating_rem" | "saturating_neg" | "saturating_abs"
+                | "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "wrapping_div"
+                | "wrapping_rem" | "wrapping_neg" | "wrapping_abs" | "wrapping_shl"
+                | "wrapping_shr"
+                    if matches!(rty, Ty::Int(_)) => rty.clone(),
                 "map" if matches!(rty, Ty::Arr(..)) => {
                     Ty::Arr(Some(Box::new(Ty::Unknown)), None)
                 }
                 "remove" if matches!(rty, Ty::Arr(Some(_), _)) => {
                     match rty {
                         Ty::Arr(Some(e), _) => *e.clone(),
+                        _ => Ty::Unknown,
+                    }
+                }
+                "split_off" | "drain" if matches!(rty, Ty::Arr(Some(_), _)) => {
+                    match &rty {
+                        Ty::Arr(Some(e), _) => Ty::Arr(Some(e.clone()), None),
+                        _ => Ty::Unknown,
+                    }
+                }
+                "swap_remove" if matches!(rty, Ty::Arr(Some(_), _)) => {
+                    match &rty {
+                        Ty::Arr(Some(e), _) => *e.clone(),
+                        _ => Ty::Unknown,
+                    }
+                }
+                "pop" if matches!(rty, Ty::Arr(Some(_), _)) => {
+                    match &rty {
+                        Ty::Arr(Some(e), _) => Ty::Opt(e.clone()),
                         _ => Ty::Unknown,
                     }
                 }
@@ -4594,14 +4721,14 @@ fn infer_ty(e: &syn::Expr, cx: &Cx) -> Ty {
                 // `is_ascii_alphanumeric` (Ty::Str | Ty::Unknown). The
                 // value lowering's Str arm fires on the resulting Str.
                 "to_string" if matches!(rty, Ty::Str | Ty::Unknown) => Ty::Str,
-                "to_string" if matches!(rty, Ty::Int) => Ty::Str,
+                "to_string" if matches!(rty, Ty::Int(_)) => Ty::Str,
                 "is_ascii_alphanumeric" | "is_ascii_alphabetic" | "is_ascii_digit"
                     | "is_ascii_uppercase" | "is_ascii_lowercase" | "is_ascii_hexdigit"
                     | "is_ascii_whitespace"
                     if matches!(rty, Ty::Str | Ty::Unknown) => Ty::Bool,
                 "chars" if matches!(rty, Ty::Str) => Ty::Arr(Some(Box::new(Ty::Str)), None),
-                "len" if matches!(rty, Ty::Str | Ty::Unknown) => Ty::Int,
-                "len_utf8" if matches!(rty, Ty::Str) => Ty::Int,
+                "len" if matches!(rty, Ty::Str | Ty::Unknown) => Ty::Int(None),
+                "len_utf8" if matches!(rty, Ty::Str) => Ty::Int(None),
                 // the option predicates answer bool (the value lowering
                 // proves them with the None≡"" empty test)
                 "is_none" | "is_some" | "is_some_and" => Ty::Bool,
@@ -4622,11 +4749,11 @@ fn infer_ty(e: &syn::Expr, cx: &Cx) -> Ty {
                 // PREVIOUS value (the lowerer hoists the read-then-add)
                 "load" => match &rty {
                     Ty::AtomicBool => Ty::Bool,
-                    Ty::AtomicInt => Ty::Int,
+                    Ty::AtomicInt => Ty::Int(None),
                     _ => Ty::Unknown,
                 },
                 "fetch_add" => match &rty {
-                    Ty::AtomicInt => Ty::Int,
+                    Ty::AtomicInt => Ty::Int(None),
                     _ => Ty::Unknown,
                 },
                 // guard acquisition is the receiver itself (no second
@@ -4667,7 +4794,7 @@ fn infer_ty(e: &syn::Expr, cx: &Cx) -> Ty {
                 // str::find/rfind → Option<usize> (None ≡ "", the store's
                 // absent value; the index is a decimal string otherwise)
                 "find" | "rfind" if matches!(rty, Ty::Str) => {
-                    Ty::Opt(Box::new(Ty::Int))
+                    Ty::Opt(Box::new(Ty::Int(None)))
                 }
                 "find" | "rfind" | "find_map" if matches!(rty, Ty::Arr(..)) => {
                     match rty {
@@ -5039,9 +5166,9 @@ fn lower_expr_stmt(e: &syn::Expr, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) ->
                 let len_tmp = fresh_tmp(cx, "__sh2n");
                 let idx_tmp = fresh_tmp(cx, "__sh2i");
                 out.push(assign_stmt(&len_tmp, json!({"args":[str_lit(&name)],"func":"arrayLen","purity":"PureCpu","type":"Call"})));
-                cx.vars.borrow_mut().insert(len_tmp.clone(), Ty::Int);
+                cx.vars.borrow_mut().insert(len_tmp.clone(), Ty::Int(None));
                 out.push(assign_stmt(&idx_tmp, arith_bin("-", arith_var(&len_tmp), arith_num(1))));
-                cx.vars.borrow_mut().insert(idx_tmp.clone(), Ty::Int);
+                cx.vars.borrow_mut().insert(idx_tmp.clone(), Ty::Int(None));
                 return Some(json!({
                     "cond": test_call(&format!("${} -gt 0", len_tmp)),
                     "then": [expr_stmt(json!({
@@ -5069,11 +5196,11 @@ fn lower_expr_stmt(e: &syn::Expr, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) ->
                     h.extend(ih);
                     h.push(assign_stmt(&newlen_tmp, iv));
                 }
-                cx.vars.borrow_mut().insert(newlen_tmp.clone(), Ty::Int);
+                cx.vars.borrow_mut().insert(newlen_tmp.clone(), Ty::Int(None));
                 out.push(assign_stmt(&len_tmp, json!({"args":[str_lit(&name)],"func":"arrayLen","purity":"PureCpu","type":"Call"})));
-                cx.vars.borrow_mut().insert(len_tmp.clone(), Ty::Int);
+                cx.vars.borrow_mut().insert(len_tmp.clone(), Ty::Int(None));
                 out.push(assign_stmt(&count_tmp, arith_bin("-", arith_var(&len_tmp), arith_var(&newlen_tmp))));
-                cx.vars.borrow_mut().insert(count_tmp.clone(), Ty::Int);
+                cx.vars.borrow_mut().insert(count_tmp.clone(), Ty::Int(None));
                 return Some(json!({
                     "cond": test_call(&format!("${} -gt 0", count_tmp)),
                     "then": [expr_stmt(json!({
@@ -5119,23 +5246,23 @@ fn lower_expr_stmt(e: &syn::Expr, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) ->
                     h.extend(ih);
                     h.push(assign_stmt(&newsize_tmp, value_expr(&m.args[0], cx)));
                 }
-                cx.vars.borrow_mut().insert(newsize_tmp.clone(), Ty::Int);
+                cx.vars.borrow_mut().insert(newsize_tmp.clone(), Ty::Int(None));
                 out.push(assign_stmt(&len_tmp, json!({"args":[str_lit(&name)],"func":"arrayLen","purity":"PureCpu","type":"Call"})));
-                cx.vars.borrow_mut().insert(len_tmp.clone(), Ty::Int);
+                cx.vars.borrow_mut().insert(len_tmp.clone(), Ty::Int(None));
                 // shrink if needed
                 out.push(json!({
                     "cond": test_call(&format!("${} -lt ${}", newsize_tmp, len_tmp)),
                     "then": [expr_stmt(json!({
-                        "type":"MethodCall","object":get_var(&name),"method":"splice",
-                        "args":[get_var(&newsize_tmp), arith_bin("-", arith_var(&len_tmp), arith_var(&newsize_tmp))],
+                        "args": [str_lit(&name), json!({"type":"MethodCall","object":array_items_call(&name),"method":"toSpliced","args":[get_var(&newsize_tmp), arith_bin("-", arith_var(&len_tmp), arith_var(&newsize_tmp))]}),],
+                        "func": "setVar", "purity": "Emulable", "type": "Call"
                     }))],
                     "elsifs": [], "else": [], "type":"If",
                 }));
                 // grow count
                 out.push(assign_stmt(&count_tmp, arith_bin("-", arith_var(&newsize_tmp), arith_var(&len_tmp))));
-                cx.vars.borrow_mut().insert(count_tmp.clone(), Ty::Int);
-                out.push(assign_stmt(&i_tmp, arith_num(0)));
-                cx.vars.borrow_mut().insert(i_tmp.clone(), Ty::Int);
+                cx.vars.borrow_mut().insert(count_tmp.clone(), Ty::Int(None));
+                out.push(assign_stmt(&i_tmp, arith_value(arith_num(0))));
+                cx.vars.borrow_mut().insert(i_tmp.clone(), Ty::Int(None));
                 out.push(json!({
                     "cond": test_call(&format!("${} -gt 0", count_tmp)),
                     "then": [json!({
@@ -5180,22 +5307,190 @@ fn lower_expr_stmt(e: &syn::Expr, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) ->
                     "args": []
                 })));
             }
+            // `v.sort()` — in-place sort. Emit as a MethodCall so the
+            // runtime sorts the stored native array. (JS default sort is
+            // lexicographic; adequate for the store's string/number mix.)
+            if m.method == "sort" && m.args.is_empty() && matches!(recv_ty, Ty::Arr(..)) {
+                let Some(name) = recv_name.clone() else {
+                    refuse("sort target (a plain variable receiver is required)", m.receiver.span());
+                };
+                let is_int_arr = match &recv_ty {
+                    Ty::Arr(Some(t), _) => matches!(**t, Ty::Int(_)),
+                    _ => false,
+                };
+                if !is_int_arr {
+                    out.push(expr_stmt(json!({
+                        "args": [str_lit(&name), json!({"type": "MethodCall", "object": array_items_call(&name), "method": "sort", "args": []})],
+                        "func": "setVar", "purity": "Emulable", "type": "Call"
+                    })));
+                    return None;
+                }
+                // Selection sort by numeric value into a fresh array.
+                let work = fresh_tmp(cx, "__sh2wk");
+                let outa = fresh_tmp(cx, "__sh2so");
+                let wlen = fresh_tmp(cx, "__sh2wl");
+                let min_idx = fresh_tmp(cx, "__sh2mi");
+                let min_val = fresh_tmp(cx, "__sh2mv");
+                let i_tmp = fresh_tmp(cx, "__sh2i");
+                let cur = fresh_tmp(cx, "__sh2cu");
+                cx.vars.borrow_mut().insert(work.clone(), Ty::Arr(Some(Box::new(Ty::Int(None))), None));
+                cx.vars.borrow_mut().insert(outa.clone(), Ty::Arr(Some(Box::new(Ty::Int(None))), None));
+                cx.vars.borrow_mut().insert(wlen.clone(), Ty::Int(None));
+                cx.vars.borrow_mut().insert(min_idx.clone(), Ty::Int(None));
+                cx.vars.borrow_mut().insert(min_val.clone(), Ty::Int(None));
+                cx.vars.borrow_mut().insert(i_tmp.clone(), Ty::Int(None));
+                cx.vars.borrow_mut().insert(cur.clone(), Ty::Int(None));
+                out.push(expr_stmt(json!({
+                    "args": [str_lit(&work), array_items_call(&name)],
+                    "func": "setVar", "purity": "Emulable", "type": "Call"
+                })));
+                out.push(expr_stmt(json!({
+                    "args": [str_lit(&outa), json!({"elements": [], "type": "Array"})],
+                    "func": "setArray", "purity": "Emulable", "type": "Call"
+                })));
+                // initial wlen
+                out.push(assign_stmt(&wlen, json!({"args":[str_lit(&work)],"func":"arrayLen","purity":"PureCpu","type":"Call"})));
+                // outer while: wlen > 0
+                let inner_find = vec![
+                    assign_stmt(&min_idx, arith_value(arith_num(0))),
+                    assign_stmt(&min_val, array_index_pos(&work, arith_value(arith_num(0)))),
+                    assign_stmt(&i_tmp, arith_value(arith_num(1))),
+                    json!({
+                        "cond": test_call(&format!("${} -lt ${}", i_tmp.clone(), wlen.clone())),
+                        "body": [
+                            assign_stmt(&cur, array_index_pos(&work, arith_value(arith_var(&i_tmp)))),
+                            json!({
+                                "cond": test_call(&format!("${} -lt ${}", cur.clone(), min_val.clone())),
+                                "then": [
+                                    assign_stmt(&min_val, get_var(&cur)),
+                                    assign_stmt(&min_idx, get_var(&i_tmp)),
+                                ],
+                                "elsifs": [], "else": [], "type": "If",
+                            }),
+                            assign_stmt(&i_tmp, arith_bin("+", arith_var(&i_tmp), arith_num(1))),
+                        ],
+                        "type": "While",
+                    }),
+                    array_append_stmt(&outa, vec![array_index_pos(&work, arith_value(arith_var(&min_idx)))]),
+                    expr_stmt(json!({
+                        "args": [str_lit(&work), json!({"type": "MethodCall", "object": array_items_call(&work), "method": "toSpliced", "args": [get_var(&min_idx), json!({"type": "Arith", "ast": {"type": "Num", "value": 1}})]})],
+                        "func": "setVar", "purity": "Emulable", "type": "Call"
+                    })),
+                ];
+                let mut outer_body = Vec::new();
+                outer_body.extend(inner_find.clone());
+                outer_body.push(assign_stmt(&wlen, json!({"args":[str_lit(&work)],"func":"arrayLen","purity":"PureCpu","type":"Call"})));
+                out.push(json!({
+                    "cond": test_call(&format!("${} -gt 0", wlen.clone())),
+                    "body": outer_body,
+                    "type": "While",
+                }));
+                // v = out
+                out.push(expr_stmt(json!({
+                    "args": [str_lit(&name), array_items_call(&outa)],
+                    "func": "setVar", "purity": "Emulable", "type": "Call"
+                })));
+                return None;
+            }
+            // `v.dedup()` — remove consecutive duplicates in place.
+            if m.method == "dedup" && m.args.is_empty() && matches!(recv_ty, Ty::Arr(..)) {
+                let Some(name) = recv_name.clone() else {
+                    refuse("dedup target (a plain variable receiver is required)", m.receiver.span());
+                };
+                let elem_ty = match &recv_ty { Ty::Arr(Some(t), _) => (**t).clone(), _ => Ty::Unknown };
+                let tmp = fresh_tmp(cx, "__sh2ded");
+                let i_tmp = fresh_tmp(cx, "__sh2i");
+                let len_tmp = fresh_tmp(cx, "__sh2l");
+                let cur_tmp = fresh_tmp(cx, "__sh2cur");
+                let prev_tmp = fresh_tmp(cx, "__sh2prev");
+                cx.vars.borrow_mut().insert(tmp.clone(), Ty::Arr(Some(Box::new(elem_ty)), None));
+                cx.vars.borrow_mut().insert(i_tmp.clone(), Ty::Int(None));
+                cx.vars.borrow_mut().insert(len_tmp.clone(), Ty::Int(None));
+                cx.vars.borrow_mut().insert(cur_tmp.clone(), Ty::Unknown);
+                cx.vars.borrow_mut().insert(prev_tmp.clone(), Ty::Unknown);
+                out.push(set_array_stmt(&tmp, Vec::new()));
+                out.push(assign_stmt(&len_tmp, json!({"args":[str_lit(&name)],"func":"arrayLen","purity":"PureCpu","type":"Call"})));
+                out.push(assign_stmt(&i_tmp, arith_value(arith_num(0))));
+                let cur_read = array_index_raw(&name, arith_value(arith_var(&i_tmp)));
+                let body = vec![
+                    assign_stmt(&cur_tmp, cur_read),
+                    json!({
+                        "cond": test_call(&format!("${} -eq 0", i_tmp)),
+                        "then": [array_append_stmt(&tmp, vec![get_var(&cur_tmp)])],
+                        "elsifs": [],
+                        "else": [json!({
+                            "cond": test_call(&format!("${} != ${}", cur_tmp, prev_tmp)),
+                            "then": [array_append_stmt(&tmp, vec![get_var(&cur_tmp)])],
+                            "elsifs": [],
+                            "else": [],
+                            "type": "If",
+                        })],
+                        "type": "If",
+                    }),
+                    // set prev_tmp = cur_tmp (already) - not needed
+                    assign_stmt(&prev_tmp, get_var(&cur_tmp)),
+                    assign_stmt(&i_tmp, arith_bin("+", arith_var(&i_tmp), arith_num(1))),
+                ];
+                // need prev_tmp assigned before compare in else; insert assignment
+                // We'll prepend prev_tmp assignment inside else by replacing: instead assign prev_tmp before the if.
+                // Simpler: assign prev_tmp = arr[i-1] at start of iteration when i>0.
+                out.push(json!({"cond": test_call(&format!("${} -lt ${}", i_tmp, len_tmp)), "body": body, "type": "While"}));
+                // fix: assign prev_tmp before compare — inject by changing body order: assign prev_tmp first
+                out.push(expr_stmt(json!({"args":[str_lit(&name), array_items_call(&tmp)],"func":"setVar","purity":"Emulable","type":"Call"})));
+                return None;
+            }
+
             // `v.insert(i, x)` on a proven array — Rust inserts at index
             // and returns (); lower to a statement that performs the splice
             // mutation and yields no value, so value-position uses do not
             // receive the splice's removed-element array.
             if m.method == "insert" && m.args.len() == 2 && matches!(recv_ty, Ty::Arr(..)) {
-                let v = value_expr(&m.receiver, cx);
-                return Some(expr_stmt(json!({
-                    "type": "MethodCall",
-                    "object": v,
-                    "method": "splice",
+                let Some(name) = recv_name.clone() else {
+                    refuse(
+                        "insert target (a plain variable receiver is required)",
+                        m.receiver.span(),
+                    );
+                };
+                let idx = value_expr(&m.args[0], cx);
+                let val = value_expr(&m.args[1], cx);
+                // Mutate the STORED array (not a copy): rebuild it with the
+                // element spliced in at `idx`, then write it back through
+                // setVar so the rest of the program observes the change.
+                cx.hoist.borrow_mut().push(expr_stmt(json!({
                     "args": [
-                        value_expr(&m.args[0], cx),
-                        json!({"type": "Arith", "ast": {"type": "Num", "value": 0}}),
-                        value_expr(&m.args[1], cx),
+                        str_lit(&name),
+                        json!({"type": "MethodCall", "object": array_items_call(&name), "method": "toSpliced", "args": [idx, json!({"type": "Arith", "ast": {"type": "Num", "value": 0}}), val]}),
                     ],
+                    "func": "setVar", "purity": "Emulable", "type": "Call"
                 })));
+                // setVar hoist runs before this statement's output, but we
+                // also need it to run; returning None means no extra node.
+                return None;
+            }
+            // `v.swap_remove(i)` in statement position — mutate stored array.
+            if m.method == "swap_remove" && m.args.len() == 1 && matches!(recv_ty, Ty::Arr(..)) {
+                let Some(name) = recv_name.clone() else {
+                    refuse("swap_remove target (a plain variable receiver is required)", m.receiver.span());
+                };
+                let idx = value_expr(&m.args[0], cx);
+                let len_tmp = fresh_tmp(cx, "__sh2ln");
+                cx.vars.borrow_mut().insert(len_tmp.clone(), Ty::Int(None));
+                cx.hoist.borrow_mut().push(assign_stmt(&len_tmp, json!({"args":[str_lit(&name)],"func":"arrayLen","purity":"PureCpu","type":"Call"})));
+                cx.hoist.borrow_mut().push(expr_stmt(json!({
+                    "args": [
+                        str_lit(&name),
+                        json!({"type": "MethodCall", "object": array_items_call(&name), "method": "toSpliced", "args": [idx.clone(), json!({"type": "Arith", "ast": {"type": "Num", "value": 1}}), json!({"type": "MethodCall", "object": array_items_call(&name), "method": "at", "args": [arith_bin("-", arith_var(&len_tmp), arith_num(1))]})]}),
+                    ],
+                    "func": "setVar", "purity": "Emulable", "type": "Call"
+                })));
+                cx.hoist.borrow_mut().push(expr_stmt(json!({
+                    "args": [
+                        str_lit(&name),
+                        json!({"type": "MethodCall", "object": array_items_call(&name), "method": "toSpliced", "args": [arith_bin("-", arith_var(&len_tmp), arith_num(1)), json!({"type": "Arith", "ast": {"type": "Num", "value": 1}})]}),
+                    ],
+                    "func": "setVar", "purity": "Emulable", "type": "Call"
+                })));
+                return None;
             }
             // `v.extend(src)` — Rust's Extend: append every element of
             // `src` to `v`, IN ORDER, `src` evaluated once (Rust consumes
@@ -5913,7 +6208,7 @@ fn plain_assign(a: &syn::ExprAssign, cx: &Cx, out: &mut Vec<Value>) -> Value {
         let ast = hoisted_arith(&a.right, cx, out, &mut ctr);
         drop(ctr);
         if !via_guard {
-            cx.vars.borrow_mut().insert(name.clone(), Ty::Int);
+            cx.vars.borrow_mut().insert(name.clone(), Ty::Int(None));
         }
         return assign_stmt(&name, arith_value(ast));
     }
@@ -6027,7 +6322,7 @@ fn compound_assign(b: &syn::ExprBinary, cx: &Cx, out: &mut Vec<Value>) -> Value 
             )),
         );
     }
-    if bitwise && !matches!(ty, Some(Ty::Int)) {
+    if bitwise && !matches!(ty, Some(Ty::Int(None)) | Some(Ty::Int(Some(_)))) {
         // LOUD, not guessed: bool keeps a bool a bool, int is bitwise —
         // `1` and `true` are different stores and cannot be interchanged.
         refuse(
@@ -6509,7 +6804,7 @@ fn lower_flatmap_for(
     };
     let elem_ty = match &oty { Ty::Arr(Some(t),_) => (**t).clone(), _ => Ty::Unknown };
     let idx = fresh_tmp(cx, "__sh2fi2"); let lenv = fresh_tmp(cx, "__sh2fl2");
-    cx.vars.borrow_mut().insert(idx.clone(), Ty::Int); cx.vars.borrow_mut().insert(lenv.clone(), Ty::Int);
+    cx.vars.borrow_mut().insert(idx.clone(), Ty::Int(None)); cx.vars.borrow_mut().insert(lenv.clone(), Ty::Int(None));
     cx.vars.borrow_mut().insert(outer_elem.clone(), elem_ty.clone());
     out.push(assign_stmt(&idx, str_lit("0")));
     out.push(assign_stmt(&lenv, json!({"type":"Call","func":"arrayLen","purity":"PureCpu","args":[str_lit(&vname)]})));
@@ -6523,7 +6818,7 @@ fn lower_flatmap_for(
     outer_body.push(set_array_stmt(&inner_arr, vec![json!({"type":"Splice","expr": array_index_raw(&outer_elem, json!({"type":"Arith","ast":{"type":"Num","value":inner_idx as i64}}))})]));
     // inner loop
     let in_idx = fresh_tmp(cx, "__sh2fi3"); let in_len = fresh_tmp(cx, "__sh2fl3");
-    cx.vars.borrow_mut().insert(in_idx.clone(), Ty::Int); cx.vars.borrow_mut().insert(in_len.clone(), Ty::Int);
+    cx.vars.borrow_mut().insert(in_idx.clone(), Ty::Int(None)); cx.vars.borrow_mut().insert(in_len.clone(), Ty::Int(None));
     let inner_elem_ty = match cx.vars.borrow().get(&inner_arr).cloned().unwrap_or(Ty::Unknown) { Ty::Arr(Some(t),_) => *t, _ => Ty::Unknown };
     cx.vars.borrow_mut().insert(name.to_string(), inner_elem_ty.clone());
     outer_body.push(assign_stmt(&in_idx, str_lit("0")));
@@ -6575,8 +6870,8 @@ fn lower_array_find(receiver: &syn::Expr, pred: &syn::Expr, cx: &Cx) -> Option<V
     let idx = fresh_tmp(cx, "__sh2fi");
     let lenv = fresh_tmp(cx, "__sh2fl");
     cx.vars.borrow_mut().insert(res.clone(), Ty::Opt(Box::new(elem_ty.clone())));
-    cx.vars.borrow_mut().insert(idx.clone(), Ty::Int);
-    cx.vars.borrow_mut().insert(lenv.clone(), Ty::Int);
+    cx.vars.borrow_mut().insert(idx.clone(), Ty::Int(None));
+    cx.vars.borrow_mut().insert(lenv.clone(), Ty::Int(None));
     cx.hoist.borrow_mut().push(assign_stmt(&res, str_lit("")));
     cx.hoist.borrow_mut().push(assign_stmt(&idx, str_lit("0")));
     match known_len {
@@ -6651,7 +6946,7 @@ fn bound_var(e: &syn::Expr, cx: &Cx, out: &mut Vec<Value>) -> String {
                 let n = id.to_string();
                 if matches!(
                     cx.vars.borrow().get(&n),
-                    Some(Ty::Int) | Some(Ty::AtomicInt)
+                    Some(Ty::Int(None)) | Some(Ty::AtomicInt)
                 ) {
                     return n;
                 }
@@ -6661,7 +6956,7 @@ fn bound_var(e: &syn::Expr, cx: &Cx, out: &mut Vec<Value>) -> String {
     let v = value_expr(e, cx);
     flush_hoist(cx, out);
     let tmp = fresh_tmp(cx, "__sh2r");
-    cx.vars.borrow_mut().insert(tmp.clone(), Ty::Int);
+    cx.vars.borrow_mut().insert(tmp.clone(), Ty::Int(None));
     out.push(assign_stmt(&tmp, v));
     tmp
 }
@@ -6924,7 +7219,7 @@ fn for_stmt(fl: &syn::ExprForLoop, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) -
         // that tuple: [Int, <source element type>].
         let base_elem_holds = ty_is_array_value(&elem_ty, cx);
         let elem_ty = if enumerate {
-            Ty::Tuple(vec![Ty::Int, elem_ty])
+            Ty::Tuple(vec![Ty::Int(None), elem_ty])
         } else {
             elem_ty
         };
@@ -6951,8 +7246,8 @@ fn for_stmt(fl: &syn::ExprForLoop, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) -
                 ));
             }
         }
-        cx.vars.borrow_mut().insert(lenv.clone(), Ty::Int);
-        cx.vars.borrow_mut().insert(idx.clone(), Ty::Int);
+        cx.vars.borrow_mut().insert(lenv.clone(), Ty::Int(None));
+        cx.vars.borrow_mut().insert(idx.clone(), Ty::Int(None));
         cx.vars.borrow_mut().insert(name.clone(), elem_ty.clone());
         // the chain WINDOW: skip(K) starts the index at K. UNCONDITIONAL —
         // the core hoists the temp's declaration to module top (`let
@@ -6973,7 +7268,7 @@ fn for_stmt(fl: &syn::ExprForLoop, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) -
                     &capv,
                     arith_value(arith_num((iter_start.saturating_add(c)) as i64)),
                 ));
-                cx.vars.borrow_mut().insert(capv.clone(), Ty::Int);
+                cx.vars.borrow_mut().insert(capv.clone(), Ty::Int(None));
                 format!("${idx} -lt ${lenv} -a ${idx} -lt ${capv}")
             }
             None => format!("${idx} -lt ${lenv}"),
@@ -7182,7 +7477,7 @@ fn for_stmt(fl: &syn::ExprForLoop, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) -
         // body lowers: without cx.vars it reads as untracked — `{i}`
         // implicit captures refused and `i.parse()`-style proofs saw
         // Unknown (n2 probe)
-        cx.vars.borrow_mut().insert(name.clone(), Ty::Int);
+        cx.vars.borrow_mut().insert(name.clone(), Ty::Int(None));
         let mut body = Vec::new();
         lower_block(&fl.body, cx, in_fn, &mut body);
         let end = if inclusive { end } else { end - 1 };
@@ -7201,7 +7496,7 @@ fn for_stmt(fl: &syn::ExprForLoop, cx: &Cx, in_fn: bool, out: &mut Vec<Value>) -
     // an impure bound (`for i in 0..f()` runs f exactly once).
     let sv = bound_var(start_e, cx, out);
     let ev = bound_var(end_e, cx, out);
-    cx.vars.borrow_mut().insert(name.clone(), Ty::Int);
+    cx.vars.borrow_mut().insert(name.clone(), Ty::Int(None));
     // The initial copy is an ARITH read, not a plain store-read: a
     // scalar assign would hand the loop variable the bound's STRING
     // view, and the increment then concatenates (`"0" + 1` = `"01"`,
@@ -7854,7 +8149,7 @@ fn std_ctor_value(
                     .map_or(false, |s| s.ident == "serde_json")
                 && matches!(
                     infer_ty(&args[0], cx),
-                    Ty::Int | Ty::AtomicInt | Ty::Bool | Ty::Str
+                    Ty::Int(_) | Ty::AtomicInt | Ty::Bool | Ty::Str
                 ) =>
         {
             Some(value_expr(&args[0], cx))
@@ -8321,7 +8616,7 @@ fn hoisted_arith(
             *ctr += 1;
             let temp = format!("__sh2a{}", ctr);
             stmts.push(assign_stmt(&temp, v));
-            cx.vars.borrow_mut().insert(temp.clone(), Ty::Int);
+            cx.vars.borrow_mut().insert(temp.clone(), Ty::Int(None));
             arith_var(&temp)
         }
         other => refuse("expression in arithmetic", other.span()),
@@ -8675,7 +8970,7 @@ fn walk_iter_chain_opt<'a>(
     let mut node: &'a syn::Expr = start;
     loop {
         match node {
-            syn::Expr::MethodCall(mc) => {
+            syn::Expr::MethodCall(mc) if mc.method != "drain" => {
                 let mname = mc.method.to_string();
                 match mname.as_str() {
                     "enumerate" => {
@@ -8807,18 +9102,24 @@ fn walk_iter_chain_opt<'a>(
                     _ => return None,
                 }
             }
+            // `drain(range)` already yields an array; treat it as a terminal
+            // source with no further iter step.
+            syn::Expr::MethodCall(mc) if mc.method == "drain" && mc.args.len() == 1 => {
+                break;
+            }
             syn::Expr::Path(_) => break, // the SOURCE reached
             _ if allow_any_base => break, // any expression (collect only)
-            other => return None,
+            _ => return None,
         }
     }
     // rev holds steps BACKWARD; reverse first, then require Iter to open
     // the pipeline and a plain-path source behind it (or any base when
-    // the caller hoists it)
+    // the caller hoists it). A drain source carries no Iter step.
     rev.reverse();
     match (rev.first(), node) {
         (Some(Step::Iter), syn::Expr::Path(p)) if p.qself.is_none() => {}
         (Some(Step::Iter), _) if allow_any_base => {}
+        (None, _) if allow_any_base => {}
         _ => return None,
     }
     Some((node, rev))
@@ -9013,7 +9314,7 @@ fn collect_chain_stmt(
     // pre-loop: fresh accumulator + hoisted bound + zeroed index
     if count_only {
         out.push(assign_stmt(dst, str_lit("0")));
-        cx.vars.borrow_mut().insert(dst.to_string(), Ty::Int);
+        cx.vars.borrow_mut().insert(dst.to_string(), Ty::Int(None));
     } else if as_string {
         out.push(assign_stmt(dst, str_lit("")));
         cx.vars.borrow_mut().insert(dst.to_string(), Ty::Str);
@@ -9038,9 +9339,9 @@ fn collect_chain_stmt(
             }),
         },
     ));
-    cx.vars.borrow_mut().insert(lenv.clone(), Ty::Int);
+    cx.vars.borrow_mut().insert(lenv.clone(), Ty::Int(None));
     out.push(assign_stmt(&idx, arith_value(arith_num(0))));
-    cx.vars.borrow_mut().insert(idx.clone(), Ty::Int);
+    cx.vars.borrow_mut().insert(idx.clone(), Ty::Int(None));
 
     // per-iteration body:
     //   __cur <- arrayIndex(SRC, POSITION)   (position = idx, or
@@ -9145,7 +9446,7 @@ fn collect_chain_stmt(
                     ) => {
                         let i_val = arith_value(pos_ast.clone());
                         loop_body.push(assign_stmt(&i_name.to_string(), i_val));
-                        cx.vars.borrow_mut().insert(i_name.to_string(), Ty::Int);
+                        cx.vars.borrow_mut().insert(i_name.to_string(), Ty::Int(None));
                         let e_val = if ty_is_array_value(&elem0_ty, cx) {
                             array_index_raw(&src_name, arith_value(pos_ast.clone()))
                         } else {
@@ -9347,6 +9648,24 @@ fn collect_chain_stmt(
 /// Wrap a raw arith AST into the A1 Arith VALUE expr.
 fn arith_value(ast: Value) -> Value {
     json!({"type": "Arith", "ast": ast})
+}
+
+fn as_stmt_value(v: Value) -> Value {
+    if v.get("type").and_then(|x| x.as_str()) == Some("Num") {
+        arith_value(v)
+    } else {
+        v
+    }
+}
+
+/// Unwrap an Arith VALUE expr back to its raw AST, so it can be embedded
+/// as a sub-expression of another arith_bin call without double-wrapping.
+fn arith_unwrap(v: Value) -> Value {
+    if v.get("type").and_then(|x| x.as_str()) == Some("Arith") {
+        v.get("ast").cloned().unwrap_or(v)
+    } else {
+        v
+    }
 }
 
 /// A block's VALUE expression: a semi-less trailing Expr, else None
@@ -10392,7 +10711,7 @@ fn hoist_cond_calls_ctx(
                             "func": "arrayLen", "purity": "PureCpu", "type": "Call"
                         }),
                     ));
-                    cx.vars.borrow_mut().insert("__sh2e".to_string(), Ty::Int);
+                    cx.vars.borrow_mut().insert("__sh2e".to_string(), Ty::Int(None));
                     syn::parse_str::<syn::Expr>("__sh2e == 0")
                         .unwrap_or_else(|_| refuse("temporary name", e.span()))
                 }
@@ -10414,7 +10733,7 @@ fn hoist_cond_calls_ctx(
             // test_string sees a PROVEN bool (`contains`) etc.
             let ty = match m.method.to_string().as_str() {
                 "contains" | "starts_with" | "ends_with" => Ty::Bool,
-                "len" => Ty::Int,
+                "len" => Ty::Int(None),
                 _ => infer_ty(e, cx),
             };
             cx.vars.borrow_mut().insert(temp.clone(), ty.clone());
@@ -11040,7 +11359,7 @@ fn format_values(
                     .get(pos_i)
                     .unwrap_or_else(|| refuse("positional format argument", span));
                 let ty = infer_ty(a, cx);
-                if *dbg && !matches!(ty, Ty::Int | Ty::Unknown) {
+                if *dbg && !matches!(ty, Ty::Int(_) | Ty::Unknown) {
                     refuse(
                         "{:?} on a non-proven-integer argument (Debug != Display)",
                         span,
@@ -11067,7 +11386,7 @@ fn format_values(
                 let expr: syn::Expr = syn::parse_str(id.as_str())
                     .unwrap_or_else(|_| refuse("named format variable", span));
                 let ty = infer_ty(&expr, cx);
-                if *dbg && !matches!(ty, Ty::Int | Ty::Unknown) {
+                if *dbg && !matches!(ty, Ty::Int(_) | Ty::Unknown) {
                     refuse(
                         "{:?} on a non-proven-integer argument (Debug != Display)",
                         span,
@@ -11729,7 +12048,7 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                 let numeric = field_tys
                     .iter()
                     .find(|(n, _)| *n == key)
-                    .is_some_and(|(_, t)| matches!(t, Ty::Int));
+                    .is_some_and(|(_, t)| matches!(t, Ty::Int(_)));
                 let value = if numeric && arith_ctor_safe(&f.expr) {
                     arith_value(arith_expr(&f.expr, cx))
                 } else {
@@ -12096,7 +12415,7 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                 let n = fresh_tmp(cx, "__sh2n");
                 let zero = json!({"type": "Arith", "ast": {"type": "Num", "value": 0i64}});
                 cx.vars.borrow_mut().insert(t.clone(), Ty::Opt(Box::new(elem)));
-                cx.vars.borrow_mut().insert(n.clone(), Ty::Int);
+                cx.vars.borrow_mut().insert(n.clone(), Ty::Int(None));
                 let mut hoists = cx.hoist.borrow_mut();
                 hoists.push(assign_stmt(
                     &n,
@@ -12158,7 +12477,7 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                     refuse("get() (the array's element type is not proven)", m.span());
                 }
                 let idx_tmp = fresh_tmp(cx, "__sh2gi");
-                cx.vars.borrow_mut().insert(idx_tmp.clone(), Ty::Int);
+                cx.vars.borrow_mut().insert(idx_tmp.clone(), Ty::Int(None));
                 let iv = value_expr(&m.args[0], cx);
                 let ih: Vec<Value> = std::mem::take(&mut *cx.hoist.borrow_mut());
                 {
@@ -12173,7 +12492,7 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                 let t = fresh_tmp(cx, "__sh2g");
                 let n = fresh_tmp(cx, "__sh2n");
                 cx.vars.borrow_mut().insert(t.clone(), Ty::Opt(Box::new(elem)));
-                cx.vars.borrow_mut().insert(n.clone(), Ty::Int);
+                cx.vars.borrow_mut().insert(n.clone(), Ty::Int(None));
                 let mut hoists = cx.hoist.borrow_mut();
                 hoists.push(assign_stmt(
                     &n,
@@ -12514,7 +12833,7 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                                 if ty_holds_array(&recv_ty, cx) {
                                     cx.hoist.borrow_mut().push(set_array_stmt(&t, vec![v]));
                                 } else {
-                                    cx.hoist.borrow_mut().push(assign_stmt(&t, v));
+                                    cx.hoist.borrow_mut().push(assign_stmt(&t, as_stmt_value(v)));
                                 }
                                 t
                             }
@@ -12645,7 +12964,7 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                         // (`[]`, from first()/get()'s range test) is not.
                         let presence = if ty_holds_array(&recv_ty, cx) {
                             let n = fresh_tmp(cx, "__sh2pn");
-                            cx.vars.borrow_mut().insert(n.clone(), Ty::Int);
+                            cx.vars.borrow_mut().insert(n.clone(), Ty::Int(None));
                             cx.hoist.borrow_mut().push(assign_stmt(
                                 &n,
                                 json!({
@@ -12750,7 +13069,7 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                                 let v = value_expr(&m.receiver, cx);
                                 let t = fresh_tmp(cx, "__sh2o");
                                 cx.vars.borrow_mut().insert(t.clone(), recv_ty.clone());
-                                cx.hoist.borrow_mut().push(assign_stmt(&t, v));
+                                cx.hoist.borrow_mut().push(assign_stmt(&t, as_stmt_value(v)));
                                 t
                             }
                         };
@@ -12892,7 +13211,7 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                                 let v = value_expr(&m.receiver, cx);
                                 let t = fresh_tmp(cx, "__sh2o");
                                 cx.vars.borrow_mut().insert(t.clone(), recv_ty.clone());
-                                cx.hoist.borrow_mut().push(assign_stmt(&t, v));
+                                cx.hoist.borrow_mut().push(assign_stmt(&t, as_stmt_value(v)));
                                 t
                             }
                         };
@@ -12930,7 +13249,7 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                             ),
                         };
                         let d_v = match &inner {
-                            Ty::Int => str_lit("0"),
+                            Ty::Int(_) => str_lit("0"),
                             Ty::Str => str_lit(""),
                             Ty::Bool => str_lit("false"),
                             _ => refuse(
@@ -12950,7 +13269,7 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                                 let v = value_expr(&m.receiver, cx);
                                 let t = fresh_tmp(cx, "__sh2o");
                                 cx.vars.borrow_mut().insert(t.clone(), recv_ty.clone());
-                                cx.hoist.borrow_mut().push(assign_stmt(&t, v));
+                                cx.hoist.borrow_mut().push(assign_stmt(&t, as_stmt_value(v)));
                                 t
                             }
                         };
@@ -13367,7 +13686,7 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                 let want_all = rust_name == "all";
                 if let syn::Expr::Closure(c) = &m.args[0] {
                     if let Ty::Arr(Some(elem), _) = &recv_ty {
-                        if matches!(elem.as_ref(), Ty::Str | Ty::Int) {
+                        if matches!(elem.as_ref(), Ty::Str | Ty::Int(_)) {
                             if let Some(syn::Pat::Ident(pi)) = c.inputs.first() {
                                 if c.inputs.len() == 1 {
                                     let pname = pi.ident.to_string();
@@ -13401,8 +13720,8 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                                         ));
                                         let idx = fresh_tmp(cx, "__sh2qi");
                                         let lenv = fresh_tmp(cx, "__sh2qn");
-                                        cx.vars.borrow_mut().insert(idx.clone(), Ty::Int);
-                                        cx.vars.borrow_mut().insert(lenv.clone(), Ty::Int);
+                                        cx.vars.borrow_mut().insert(idx.clone(), Ty::Int(None));
+                                        cx.vars.borrow_mut().insert(lenv.clone(), Ty::Int(None));
                                         setup.push(assign_stmt(
                                             &lenv,
                                             json!({"type": "Call", "func": "arrayLen", "purity": "PureCpu", "args": [str_lit(&srctmp)]}),
@@ -13492,7 +13811,7 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
             // receiver hoists to a temp first, like the option predicates.
             if rust_name == "abs"
                 && m.args.is_empty()
-                && matches!(recv_ty, Ty::Int | Ty::Unknown)
+                && matches!(recv_ty, Ty::Int(_) | Ty::Unknown)
             {
                 let name = match &*m.receiver {
                     syn::Expr::Path(p) if p.qself.is_none() => {
@@ -13505,8 +13824,8 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                     None => {
                         let v = value_expr(&m.receiver, cx);
                         let t = fresh_tmp(cx, "__sh2a");
-                        cx.vars.borrow_mut().insert(t.clone(), Ty::Int);
-                        cx.hoist.borrow_mut().push(assign_stmt(&t, v));
+                        cx.vars.borrow_mut().insert(t.clone(), Ty::Int(None));
+                        cx.hoist.borrow_mut().push(assign_stmt(&t, as_stmt_value(v)));
                         t
                     }
                 };
@@ -13530,14 +13849,115 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                 && matches!(recv_ty, Ty::Arr(..))
                 && m.args.len() == 1
             {
-                let tmp = fresh_tmp(cx, "__sh2rm");
                 let elem_ty = match &recv_ty {
                     Ty::Arr(Some(t), _) => (**t).clone(),
                     _ => Ty::Unknown,
                 };
+                let idx = value_expr(&m.args[0], cx);
+                // Compute the receiver's store name, if it is a plain
+                // variable or a cell a guard chain aliases. Only then can
+                // we mutate the STORED array; otherwise (a computed
+                // receiver) keep the old non-mutating splice-into-temp
+                // behaviour.
+                let plain_recv = match m.receiver.as_ref() {
+                    syn::Expr::Path(p) if p.qself.is_none() => single_path(p),
+                    _ => None,
+                };
+                let store_name: Option<String> = plain_recv
+                    .map(|i| i.to_string())
+                    .or_else(|| guard_cell_target(&m.receiver, cx))
+                    .map(|n| alias_resolve(cx, &n));
+                if let Some(name) = store_name {
+                    // Capture the removed element BEFORE mutating, then
+                    // rebuild the array without it and write it back.
+                    let tmp = fresh_tmp(cx, "__sh2rm");
+                    cx.vars.borrow_mut().insert(tmp.clone(), elem_ty.clone());
+                    let read_expr = if ty_is_array_value(&elem_ty, cx) {
+                        array_index_raw(&name, idx.clone())
+                    } else {
+                        array_index_pos(&name, idx.clone())
+                    };
+                    cx.hoist.borrow_mut().push(assign_stmt(&tmp, read_expr));
+                    cx.hoist.borrow_mut().push(expr_stmt(json!({
+                        "args": [
+                            str_lit(&name),
+                            json!({"type": "MethodCall", "object": array_items_call(&name), "method": "toSpliced", "args": [idx.clone(), json!({"type": "Arith", "ast": {"type": "Num", "value": 1}})]}),
+                        ],
+                        "func": "setVar", "purity": "Emulable", "type": "Call"
+                    })));
+                    return get_var(&tmp);
+                }
+                // fallback (non-variable receiver): original behaviour
+                let tmp = fresh_tmp(cx, "__sh2rm");
                 let removed_ty = Ty::Arr(Some(Box::new(elem_ty.clone())), None);
                 cx.vars.borrow_mut().insert(tmp.clone(), removed_ty);
+                let splice_call = json!({
+                    "type": "MethodCall",
+                    "object": value_expr(&m.receiver, cx),
+                    "method": "splice",
+                    "args": [idx, json!({"type": "Arith", "ast": {"type": "Num", "value": 1}})],
+                });
+                cx.hoist.borrow_mut().push(set_array_stmt(&tmp, vec![splice_call]));
+                if ty_is_array_value(&elem_ty, cx) {
+                    return array_index_raw(&tmp, json!({"type": "Arith", "ast": {"type": "Num", "value": 0}}));
+                }
+                return array_index_pos(&tmp, json!({"type": "Arith", "ast": {"type": "Num", "value": 0}}));
+            }
+            // `v.swap_remove(i)` on a proven array — Rust removes the
+            // element at i (returning it) by swapping it with the last
+            // element and popping; O(1). Mutate the stored array.
+            if rust_name == "swap_remove"
+                && matches!(recv_ty, Ty::Arr(..))
+                && m.args.len() == 1
+            {
+                let elem_ty = match &recv_ty {
+                    Ty::Arr(Some(t), _) => (**t).clone(),
+                    _ => Ty::Unknown,
+                };
                 let idx = value_expr(&m.args[0], cx);
+                let plain_recv = match m.receiver.as_ref() {
+                    syn::Expr::Path(p) if p.qself.is_none() => single_path(p),
+                    _ => None,
+                };
+                let store_name: Option<String> = plain_recv
+                    .map(|i| i.to_string())
+                    .or_else(|| guard_cell_target(&m.receiver, cx))
+                    .map(|n| alias_resolve(cx, &n));
+                if let Some(name) = store_name {
+                    let tmp = fresh_tmp(cx, "__sh2sr");
+                    cx.vars.borrow_mut().insert(tmp.clone(), elem_ty.clone());
+                    let read_expr = if ty_is_array_value(&elem_ty, cx) {
+                        array_index_raw(&name, idx.clone())
+                    } else {
+                        array_index_pos(&name, idx.clone())
+                    };
+                    cx.hoist.borrow_mut().push(assign_stmt(&tmp, read_expr));
+                    // hoist original length
+                    let len_tmp = fresh_tmp(cx, "__sh2ln");
+                    cx.vars.borrow_mut().insert(len_tmp.clone(), Ty::Int(None));
+                    cx.hoist.borrow_mut().push(assign_stmt(&len_tmp, json!({"args":[str_lit(&name)],"func":"arrayLen","purity":"PureCpu","type":"Call"})));
+                    // mutation 1: replace idx with last element (length unchanged)
+                    cx.hoist.borrow_mut().push(expr_stmt(json!({
+                        "args": [
+                            str_lit(&name),
+                            json!({"type": "MethodCall", "object": array_items_call(&name), "method": "toSpliced", "args": [idx.clone(), json!({"type": "Arith", "ast": {"type": "Num", "value": 1}}), json!({"type": "MethodCall", "object": array_items_call(&name), "method": "at", "args": [arith_bin("-", arith_var(&len_tmp), arith_num(1))]})]}),
+                        ],
+                        "func": "setVar", "purity": "Emulable", "type": "Call"
+                    })));
+                    // mutation 2: pop the (now duplicated) last element
+                    cx.hoist.borrow_mut().push(expr_stmt(json!({
+                        "args": [
+                            str_lit(&name),
+                            json!({"type": "MethodCall", "object": array_items_call(&name), "method": "toSpliced", "args": [arith_bin("-", arith_var(&len_tmp), arith_num(1)), json!({"type": "Arith", "ast": {"type": "Num", "value": 1}})]}),
+                        ],
+                        "func": "setVar", "purity": "Emulable", "type": "Call"
+                    })));
+                    return get_var(&tmp);
+                }
+                // fallback: non-variable receiver — non-mutating splice
+                let tmp = fresh_tmp(cx, "__sh2sr");
+                let removed_ty = Ty::Arr(Some(Box::new(elem_ty.clone())), None);
+                cx.vars.borrow_mut().insert(tmp.clone(), removed_ty);
                 let splice_call = json!({
                     "type": "MethodCall",
                     "object": value_expr(&m.receiver, cx),
@@ -13557,6 +13977,426 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
             // when the array was empty. A plain variable receiver is
             // required, exactly like push/clear, so the mutation lands on
             // the store the rest of the program reads.
+            // checked_* / saturating_* / wrapping_* on integer receivers,
+            // using the receiver's integer width (Ty::IntW) for overflow.
+            if rust_name.starts_with("checked_")
+                || rust_name.starts_with("saturating_")
+                || rust_name.starts_with("wrapping_")
+                && matches!(recv_ty, Ty::Int(_))
+            {
+                let (bits, signed) = match &recv_ty {
+                    Ty::Int(Some((b, sg))) => (*b, *sg),
+                    _ => (64u8, true),
+                };
+                // mod as i128 to avoid overflow for 64-bit (only valid for bits < 63)
+                let (mod128, half128): (i128, i128) = if bits < 63 {
+                    (1i128 << bits, 1i128 << (bits - 1))
+                } else {
+                    (0, 0)
+                };
+                let suffix = rust_name.trim_start_matches("checked_")
+                    .trim_start_matches("saturating_")
+                    .trim_start_matches("wrapping_");
+                let lhs = arith_expr(&m.receiver, cx);
+                // checked_div / checked_rem by zero → None (no evaluation)
+                if suffix == "div" || suffix == "rem" {
+                    if let syn::Expr::Lit(l) = &m.args[0] {
+                        if let syn::Lit::Int(li) = &l.lit {
+                            if li.base10_parse::<i64>().ok() == Some(0) {
+                                return str_lit("");
+                            }
+                        }
+                    }
+                }
+                // shift-count handling for checked_shl / checked_shr: Rust
+                // returns None when the shift is negative or >= bits.
+                let shift_tmp: Option<String> = if !m.args.is_empty()
+                    && (suffix == "shl" || suffix == "shr")
+                {
+                    if const_int(&m.args[0], cx).is_none() {
+                        let t = fresh_tmp(cx, "__sh2sh");
+                        cx.vars.borrow_mut().insert(t.clone(), Ty::Int(None));
+                        cx.hoist.borrow_mut().push(assign_stmt(&t, as_stmt_value(arith_expr(&m.args[0], cx))));
+                        Some(t)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if rust_name.starts_with("checked_") && (suffix == "shl" || suffix == "shr") {
+                    if let Some(v) = m.args.get(0).and_then(|e| const_int(e, cx)) {
+                        if v < 0 || v >= bits as i64 {
+                            return str_lit("");
+                        }
+                    }
+                }
+                let raw = if m.args.is_empty() {
+                    if suffix == "abs" {
+                        // hoist lhs, then pick |lhs|
+                        let lhs_tmp = fresh_tmp(cx, "__sh2lhs");
+                        cx.vars.borrow_mut().insert(lhs_tmp.clone(), Ty::Int(None));
+                        cx.hoist.borrow_mut().push(assign_stmt(&lhs_tmp, as_stmt_value(lhs.clone())));
+                        let raw_tmp = fresh_tmp(cx, "__sh2ab");
+                        cx.vars.borrow_mut().insert(raw_tmp.clone(), Ty::Int(None));
+                        cx.hoist.borrow_mut().push(json!({
+                            "cond": test_call(&format!("${} -lt 0", lhs_tmp)),
+                            "then": [assign_stmt(&raw_tmp, arith_bin("-", arith_num(0), arith_var(&lhs_tmp)))],
+                            "elsifs": [],
+                            "else": [assign_stmt(&raw_tmp, get_var(&lhs_tmp))],
+                            "type": "If",
+                        }));
+                        get_var(&raw_tmp)
+                    } else {
+                        // unary neg (and any other nullary op)
+                        let z = arith_num(0);
+                        arith_bin("-", z, lhs)
+                    }
+                } else {
+                    let rhs = arith_expr(&m.args[0], cx);
+                    match suffix {
+                        "add" => arith_bin("+", lhs.clone(), rhs.clone()),
+                        "sub" => arith_bin("-", lhs.clone(), rhs.clone()),
+                        "mul" => arith_bin("*", lhs.clone(), rhs.clone()),
+                        "div" => arith_bin("/", lhs.clone(), rhs.clone()),
+                        "rem" => arith_bin("%", lhs.clone(), rhs.clone()),
+                        "shl" => {
+                            if rust_name.starts_with("wrapping_") {
+                                let cnt = if let Some(st) = &shift_tmp {
+                                    arith_var(st)
+                                } else {
+                                    rhs.clone()
+                                };
+                                let red = arith_bin("%", cnt, arith_num(bits as i64));
+                                arith_bin("<<", lhs.clone(), arith_unwrap(red))
+                            } else {
+                                arith_bin("<<", lhs.clone(), rhs.clone())
+                            }
+                        }
+                        "shr" => {
+                            if rust_name.starts_with("wrapping_") {
+                                let cnt = if let Some(st) = &shift_tmp {
+                                    arith_var(st)
+                                } else {
+                                    rhs.clone()
+                                };
+                                let red = arith_bin("%", cnt, arith_num(bits as i64));
+                                arith_bin(">>", lhs.clone(), arith_unwrap(red))
+                            } else {
+                                arith_bin(">>", lhs.clone(), rhs.clone())
+                            }
+                        }
+                        _ => arith_bin("+", lhs.clone(), rhs.clone()),
+                    }
+                };
+                // wrapping: for widths the core renders as native sized
+                // integers (32/64), coerce through a Cast so the store's
+                // number model (BigInt.asIntN) wraps exactly instead of
+                // truncating through i64. For narrower widths, reduce
+                // modulo 2^bits with the i64-safe formula below.
+                if rust_name.starts_with("wrapping_") && bits == 64 {
+                    let raw_ast = arith_unwrap(raw.clone());
+                    let cast_kind = if signed { "Int64" } else { "UInt64" };
+                    return json!({
+                        "type": "Arith",
+                        "ast": json!({"type": "Cast", "ty": json!({"kind": cast_kind}), "arg": raw_ast}),
+                    });
+                }
+                // wrapping for 64 < bits <= 128: reduce modulo 2^bits using
+                // the store's BigInt number model. The modulus/half are
+                // built from a Cast(Int64, 1) so the core coerces the raw
+                // operand to BigInt (no truncation through i64). Hoist the
+                // raw value into a temp var so its read is a direct Var and
+                // gets the BigInt coercion (arith_bigint_safe_operand).
+                if rust_name.starts_with("wrapping_") && bits >= 63 && bits <= 128 && bits != 64 {
+                    let tmp = fresh_tmp(cx, "__sh2w");
+                    cx.vars.borrow_mut().insert(tmp.clone(), Ty::Int(None));
+                    cx.hoist.borrow_mut().push(assign_stmt(&tmp, raw.clone()));
+                    let cast_one = json!({"type": "Cast", "ty": json!({"kind": "Int64"}), "arg": json!({"type": "Num", "value": 1})});
+                    let bits_cast = json!({"type": "Cast", "ty": json!({"kind": "Int64"}), "arg": json!({"type": "Num", "value": bits as i64})});
+                    let bitsm1_cast = json!({"type": "Cast", "ty": json!({"kind": "Int64"}), "arg": json!({"type": "Num", "value": (bits - 1) as i64})});
+                    let mod_ast = arith_unwrap(arith_bin("<<", cast_one.clone(), bits_cast));
+                    let half_ast = arith_unwrap(arith_bin("<<", cast_one.clone(), bitsm1_cast));
+                    let raw_var = arith_var(&tmp);
+                    if signed {
+                        let shifted = arith_bin("+", raw_var, half_ast.clone());
+                        let urem = arith_bin("%", arith_unwrap(shifted), mod_ast.clone());
+                        let urem2 = arith_bin("+", arith_unwrap(urem), mod_ast.clone());
+                        let urem3 = arith_bin("%", arith_unwrap(urem2), mod_ast.clone());
+                        let wrapped = arith_bin("-", arith_unwrap(urem3), half_ast);
+                        return wrapped;
+                    } else {
+                        let r = arith_bin("%", raw_var, mod_ast.clone());
+                        let r2 = arith_bin("+", arith_unwrap(r), mod_ast.clone());
+                        let r3 = arith_bin("%", arith_unwrap(r2), mod_ast);
+                        return r3;
+                    }
+                }
+                // wrapping: reduce modulo 2^bits (skip for >=63 bits: JS
+                // doubles cannot represent 2^64 exactly)
+                if rust_name.starts_with("wrapping_") && bits < 63 {
+                    let raw_ast = arith_unwrap(raw.clone());
+                    if signed {
+                        // ((raw + 2^(bits-1)) mod 2^bits) - 2^(bits-1)
+                        let mmod = arith_num(mod128 as i64);
+                        let shifted = arith_bin("+", raw_ast, arith_num(half128 as i64));
+                        let urem = arith_bin("%", arith_unwrap(shifted), mmod.clone());
+                        // ensure non-negative
+                        let urem2 = arith_bin("+", arith_unwrap(urem), mmod.clone());
+                        let urem3 = arith_bin("%", arith_unwrap(urem2), mmod.clone());
+                        let wrapped = arith_bin("-", arith_unwrap(urem3), arith_num(half128 as i64));
+                        return wrapped;
+                    } else {
+                        let mmod = arith_num(mod128 as i64);
+                        let r = arith_bin("%", raw_ast, mmod.clone());
+                        let r2 = arith_bin("+", arith_unwrap(r), mmod.clone());
+                        let r3 = arith_bin("%", arith_unwrap(r2), mmod);
+                        return r3;
+                    }
+                }
+                // checked: None on overflow
+                if rust_name.starts_with("checked_") && bits < 63 {
+                    let (mn, mx) = if signed {
+                        let m = 1i128 << (bits as u32 - 1);
+                        (-(m) as i64, (m - 1) as i64)
+                    } else {
+                        (0i64, ((1i128 << (bits as u32)) - 1) as i64)
+                    };
+                    let tmp = fresh_tmp(cx, "__sh2ck");
+                    cx.vars.borrow_mut().insert(tmp.clone(), Ty::Int(None));
+                    cx.hoist.borrow_mut().push(assign_stmt(&tmp, raw.clone()));
+                    if let Some(st) = &shift_tmp {
+                        cx.hoist.borrow_mut().push(json!({
+                            "cond": test_call(&format!("${} -lt 0", st)),
+                            "then": [assign_stmt(&tmp, str_lit(""))],
+                            "elsifs": [], "else": [], "type": "If",
+                        }));
+                        cx.hoist.borrow_mut().push(json!({
+                            "cond": test_call(&format!("${} -ge {}", st, bits)),
+                            "then": [assign_stmt(&tmp, str_lit(""))],
+                            "elsifs": [], "else": [], "type": "If",
+                        }));
+                    }
+                    cx.hoist.borrow_mut().push(json!({
+                        "cond": test_call(&format!("${} -lt {}", tmp, mn)),
+                        "then": [assign_stmt(&tmp, str_lit(""))],
+                        "elsifs": [], "else": [], "type": "If",
+                    }));
+                    cx.hoist.borrow_mut().push(json!({
+                        "cond": test_call(&format!("${} -gt {}", tmp, mx)),
+                        "then": [assign_stmt(&tmp, str_lit(""))],
+                        "elsifs": [], "else": [], "type": "If",
+                    }));
+                    return get_var(&tmp);
+                }
+                // saturating: clamp on overflow
+                if rust_name.starts_with("saturating_") && bits < 63 {
+                    let (mn, mx) = if signed {
+                        let m = 1i128 << (bits as u32 - 1);
+                        (-(m) as i64, (m - 1) as i64)
+                    } else {
+                        (0i64, ((1i128 << (bits as u32)) - 1) as i64)
+                    };
+                    let tmp = fresh_tmp(cx, "__sh2sat");
+                    cx.vars.borrow_mut().insert(tmp.clone(), Ty::Int(None));
+                    cx.hoist.borrow_mut().push(assign_stmt(&tmp, raw.clone()));
+                    cx.hoist.borrow_mut().push(json!({
+                        "cond": test_call(&format!("${} -lt {}", tmp, mn)),
+                        "then": [assign_stmt(&tmp, arith_cast_int64(mn))],
+                        "elsifs": [], "else": [], "type": "If",
+                    }));
+                    cx.hoist.borrow_mut().push(json!({
+                        "cond": test_call(&format!("${} -gt {}", tmp, mx)),
+                        "then": [assign_stmt(&tmp, arith_cast_int64(mx))],
+                        "elsifs": [], "else": [], "type": "If",
+                    }));
+                    return get_var(&tmp);
+                }
+                // checked: 64-bit signed via Arith cond (BigInt-safe)
+                if rust_name.starts_with("checked_") && bits == 64 && signed {
+                    let mn: i64 = i64::MIN;
+                    let mx: i64 = i64::MAX;
+                    let tmp = fresh_tmp(cx, "__sh2ck");
+                    cx.vars.borrow_mut().insert(tmp.clone(), Ty::Str);
+                    cx.hoist.borrow_mut().push(assign_stmt(&tmp, wrap_nums_cast_int64(raw.clone())));
+                    if let Some(st) = &shift_tmp {
+                        cx.hoist.borrow_mut().push(json!({
+                            "cond": test_call(&format!("${} -lt 0", st)),
+                            "then": [assign_stmt(&tmp, str_lit(""))],
+                            "elsifs": [], "else": [], "type": "If",
+                        }));
+                        cx.hoist.borrow_mut().push(json!({
+                            "cond": test_call(&format!("${} -ge {}", st, bits)),
+                            "then": [assign_stmt(&tmp, str_lit(""))],
+                            "elsifs": [], "else": [], "type": "If",
+                        }));
+                    }
+                    let mn_bound = json!({"type": "Cast", "ty": json!({"kind": "Int64"}), "arg": json!({"type": "Num", "value": mn})});
+                    let mx_bound = json!({"type": "Cast", "ty": json!({"kind": "Int64"}), "arg": json!({"type": "Num", "value": mx})});
+                    cx.hoist.borrow_mut().push(json!({
+                        "cond": json!({"type": "Arith", "ast": json!({"type": "Bin", "op": "<", "lhs": json!({"type": "Var", "name": tmp.clone()}), "rhs": mn_bound})}),
+                        "then": [assign_stmt(&tmp, str_lit(""))],
+                        "elsifs": [], "else": [], "type": "If",
+                    }));
+                    cx.hoist.borrow_mut().push(json!({
+                        "cond": json!({"type": "Arith", "ast": json!({"type": "Bin", "op": ">", "lhs": json!({"type": "Var", "name": tmp.clone()}), "rhs": mx_bound})}),
+                        "then": [assign_stmt(&tmp, str_lit(""))],
+                        "elsifs": [], "else": [], "type": "If",
+                    }));
+                    return get_var(&tmp);
+                }
+                // saturating: 64-bit signed via Arith cond
+                if rust_name.starts_with("saturating_") && bits == 64 && signed {
+                    let mn: i64 = i64::MIN;
+                    let mx: i64 = i64::MAX;
+                    let tmp = fresh_tmp(cx, "__sh2sat");
+                    cx.vars.borrow_mut().insert(tmp.clone(), Ty::Str);
+                    // Force a store var (not lifted) so the value is stored
+                    // as a string and read back exactly (no asIntN wrap).
+                    cx.hoist.borrow_mut().push(assign_stmt(&tmp, str_lit("")));
+                    cx.hoist.borrow_mut().push(assign_stmt(&tmp, wrap_nums_cast_int64(raw.clone())));
+                    let mn_bound = json!({"type": "Cast", "ty": json!({"kind": "Int64"}), "arg": json!({"type": "Num", "value": mn})});
+                    let mx_bound = json!({"type": "Cast", "ty": json!({"kind": "Int64"}), "arg": json!({"type": "Num", "value": mx})});
+                    cx.hoist.borrow_mut().push(json!({
+                        "cond": json!({"type": "Arith", "ast": json!({"type": "Bin", "op": "<", "lhs": json!({"type": "Var", "name": tmp.clone()}), "rhs": mn_bound})}),
+                        "then": [assign_stmt(&tmp, arith_cast_int64(mn))],
+                        "elsifs": [], "else": [], "type": "If",
+                    }));
+                    cx.hoist.borrow_mut().push(json!({
+                        "cond": json!({"type": "Arith", "ast": json!({"type": "Bin", "op": ">", "lhs": json!({"type": "Var", "name": tmp.clone()}), "rhs": mx_bound})}),
+                        "then": [assign_stmt(&tmp, arith_cast_int64(mx))],
+                        "elsifs": [], "else": [], "type": "If",
+                    }));
+                    return get_var(&tmp);
+                }
+                // checked: 64-bit unsigned via Arith cond (BigInt-safe)
+                if rust_name.starts_with("checked_") && bits == 64 && !signed {
+                    let mn: i64 = 0;
+                    let mx: i64 = -1; // u64::MAX via asUintN
+                    let tmp = fresh_tmp(cx, "__sh2ck");
+                    cx.vars.borrow_mut().insert(tmp.clone(), Ty::Str);
+                    cx.hoist.borrow_mut().push(assign_stmt(&tmp, wrap_nums_cast_uint64(raw.clone())));
+                    if let Some(st) = &shift_tmp {
+                        cx.hoist.borrow_mut().push(json!({
+                            "cond": test_call(&format!("${} -lt 0", st)),
+                            "then": [assign_stmt(&tmp, str_lit(""))],
+                            "elsifs": [], "else": [], "type": "If",
+                        }));
+                        cx.hoist.borrow_mut().push(json!({
+                            "cond": test_call(&format!("${} -ge {}", st, bits)),
+                            "then": [assign_stmt(&tmp, str_lit(""))],
+                            "elsifs": [], "else": [], "type": "If",
+                        }));
+                    }
+                    let mn_bound = json!({"type": "Cast", "ty": json!({"kind": "UInt64"}), "arg": json!({"type": "Num", "value": mn})});
+                    let mx_bound = json!({"type": "Cast", "ty": json!({"kind": "UInt64"}), "arg": json!({"type": "Num", "value": mx})});
+                    cx.hoist.borrow_mut().push(json!({
+                        "cond": json!({"type": "Arith", "ast": json!({"type": "Bin", "op": "<", "lhs": json!({"type": "Var", "name": tmp.clone()}), "rhs": mn_bound})}),
+                        "then": [assign_stmt(&tmp, str_lit(""))],
+                        "elsifs": [], "else": [], "type": "If",
+                    }));
+                    cx.hoist.borrow_mut().push(json!({
+                        "cond": json!({"type": "Arith", "ast": json!({"type": "Bin", "op": ">", "lhs": json!({"type": "Var", "name": tmp.clone()}), "rhs": mx_bound})}),
+                        "then": [assign_stmt(&tmp, str_lit(""))],
+                        "elsifs": [], "else": [], "type": "If",
+                    }));
+                    return get_var(&tmp);
+                }
+                // saturating: 64-bit unsigned via Arith cond
+                if rust_name.starts_with("saturating_") && bits == 64 && !signed {
+                    let mn: i64 = 0;
+                    let mx: i64 = -1; // u64::MAX via asUintN
+                    let tmp = fresh_tmp(cx, "__sh2sat");
+                    cx.vars.borrow_mut().insert(tmp.clone(), Ty::Str);
+                    cx.hoist.borrow_mut().push(assign_stmt(&tmp, str_lit("")));
+                    cx.hoist.borrow_mut().push(assign_stmt(&tmp, wrap_nums_cast_uint64(raw.clone())));
+                    let mn_bound = json!({"type": "Cast", "ty": json!({"kind": "UInt64"}), "arg": json!({"type": "Num", "value": mn})});
+                    let mx_bound = json!({"type": "Cast", "ty": json!({"kind": "UInt64"}), "arg": json!({"type": "Num", "value": mx})});
+                    cx.hoist.borrow_mut().push(json!({
+                        "cond": json!({"type": "Arith", "ast": json!({"type": "Bin", "op": "<", "lhs": json!({"type": "Var", "name": tmp.clone()}), "rhs": mn_bound})}),
+                        "then": [assign_stmt(&tmp, arith_cast_uint64(mn))],
+                        "elsifs": [], "else": [], "type": "If",
+                    }));
+                    cx.hoist.borrow_mut().push(json!({
+                        "cond": json!({"type": "Arith", "ast": json!({"type": "Bin", "op": ">", "lhs": json!({"type": "Var", "name": tmp.clone()}), "rhs": mx_bound})}),
+                        "then": [assign_stmt(&tmp, arith_cast_uint64(mx))],
+                        "elsifs": [], "else": [], "type": "If",
+                    }));
+                    return get_var(&tmp);
+                }
+                let _ = (bits, signed);
+                return raw;
+            }
+            // `v.split_off(at)` — split into two: v keeps [0,at), returns tail.
+            if rust_name == "split_off" && m.args.len() == 1 && matches!(recv_ty, Ty::Arr(..)) {
+                let Some(name) = recv_name.clone() else {
+                    refuse("split_off target (a plain variable receiver is required)", m.receiver.span());
+                };
+                let elem_ty = match &recv_ty { Ty::Arr(Some(t), _) => (**t).clone(), _ => Ty::Unknown };
+                let tmp = fresh_tmp(cx, "__sh2spl");
+                let at_val = value_expr(&m.args[0], cx);
+                cx.vars.borrow_mut().insert(tmp.clone(), Ty::Arr(Some(Box::new(elem_ty)), None));
+                // tmp = arr.slice(at)  (tail)
+                cx.hoist.borrow_mut().push(assign_stmt(&tmp, json!({
+                    "type": "MethodCall",
+                    "object": array_items_call(&name),
+                    "method": "slice",
+                    "args": [at_val.clone()],
+                })));
+                // truncate v to at: store the first `at` elements back.
+                cx.hoist.borrow_mut().push(expr_stmt(json!({
+                    "args": [
+                        str_lit(&name),
+                        json!({"type": "MethodCall", "object": array_items_call(&name), "method": "slice", "args": [arith_value(arith_num(0)), at_val.clone()]}),
+                    ],
+                    "func": "setVar", "purity": "Emulable", "type": "Call"
+                })));
+                return array_items_call(&tmp);
+            }
+            // `v.drain(range)` — remove a range, return removed elements.
+            if rust_name == "drain" && m.args.len() == 1 && matches!(recv_ty, Ty::Arr(..)) {
+                let Some(name) = recv_name.clone() else {
+                    refuse("drain target (a plain variable receiver is required)", m.receiver.span());
+                };
+                let elem_ty = match &recv_ty { Ty::Arr(Some(t), _) => (**t).clone(), _ => Ty::Unknown };
+                let tmp = fresh_tmp(cx, "__sh2drn");
+                cx.vars.borrow_mut().insert(tmp.clone(), Ty::Arr(Some(Box::new(elem_ty)), None));
+                // parse range
+                let (start_expr, end_expr) = match &m.args[0] {
+                    syn::Expr::Range(r) => (r.start.clone(), r.end.clone()),
+                    _ => (None, None),
+                };
+                let start_tmp = fresh_tmp(cx, "__sh2s");
+                let end_tmp = fresh_tmp(cx, "__sh2e");
+                cx.vars.borrow_mut().insert(start_tmp.clone(), Ty::Int(None));
+                cx.vars.borrow_mut().insert(end_tmp.clone(), Ty::Int(None));
+                let start_val = match start_expr {
+                    Some(e) => value_expr(&e, cx),
+                    None => arith_value(arith_num(0)),
+                };
+                let end_val = match end_expr {
+                    Some(e) => value_expr(&e, cx),
+                    None => json!({"args":[str_lit(&name)],"func":"arrayLen","purity":"PureCpu","type":"Call"}),
+                };
+                cx.hoist.borrow_mut().push(assign_stmt(&start_tmp, start_val.clone()));
+                cx.hoist.borrow_mut().push(assign_stmt(&end_tmp, end_val.clone()));
+                // tmp = arr.slice(start, end)
+                cx.hoist.borrow_mut().push(assign_stmt(&tmp, json!({
+                    "type": "MethodCall",
+                    "object": array_items_call(&name),
+                    "method": "slice",
+                    "args": [get_var(&start_tmp), get_var(&end_tmp)],
+                })));
+                // remove range: store array without [start,end)
+                cx.hoist.borrow_mut().push(expr_stmt(json!({
+                    "args": [
+                        str_lit(&name),
+                        json!({"type": "MethodCall", "object": array_items_call(&name), "method": "toSpliced", "args": [get_var(&start_tmp), arith_bin("-", arith_var(&end_tmp), arith_var(&start_tmp))]}),
+                    ],
+                    "func": "setVar", "purity": "Emulable", "type": "Call"
+                })));
+                return array_items_call(&tmp);
+            }
             if rust_name == "pop"
                 && m.args.is_empty()
                 && matches!(recv_ty, Ty::Arr(..))
@@ -13573,8 +14413,8 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                 let idx_tmp = fresh_tmp(cx, "__sh2i");
                 let removed_tmp = fresh_tmp(cx, "__sh2rm");
                 cx.vars.borrow_mut().insert(res_tmp.clone(), Ty::Opt(Box::new(elem_ty.clone())));
-                cx.vars.borrow_mut().insert(len_tmp.clone(), Ty::Int);
-                cx.vars.borrow_mut().insert(idx_tmp.clone(), Ty::Int);
+                cx.vars.borrow_mut().insert(len_tmp.clone(), Ty::Int(None));
+                cx.vars.borrow_mut().insert(idx_tmp.clone(), Ty::Int(None));
                 cx.vars.borrow_mut().insert(
                     removed_tmp.clone(),
                     Ty::Arr(Some(Box::new(elem_ty.clone())), None),
@@ -13589,10 +14429,10 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                     "cond": test_call(&format!("${} -gt 0", len_tmp)),
                     "then": [
                         assign_stmt(&idx_tmp, arith_bin("-", arith_var(&len_tmp), arith_num(1))),
-                        set_array_stmt(&removed_tmp, vec![json!({
+                                                set_array_stmt(&removed_tmp, vec![json!({
                             "type":"MethodCall",
-                            "object": get_var(&name),
-                            "method": "splice",
+                            "object": array_items_call(&name),
+                            "method":"splice",
                             "args": [get_var(&idx_tmp), json!({"type":"Arith","ast":{"type":"Num","value":1}})],
                         })]),
                         assign_stmt(&res_tmp, if ty_is_array_value(&elem_ty, cx) {
@@ -13630,7 +14470,7 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                 // stays on the proven element type, never the method
                 // name.
                 (Ty::Arr(Some(e), _), "contains")
-                    if matches!(&**e, Ty::Str | Ty::Int | Ty::Unknown) =>
+                    if matches!(&**e, Ty::Str | Ty::Int(_) | Ty::Unknown) =>
                 {
                     "includes"
                 }
@@ -13719,7 +14559,7 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                 // operand). Values beyond 2^53 lose precision only when
                 // arith computed them — the pre-existing JS-number
                 // property of every arithmetic expr, not new here.
-                (Ty::Int, "to_string") => "<int2str>",
+                (Ty::Int(_), "to_string") => "<int2str>",
                 // `v.reverse()` — Vec::reverse. The rewrite to
                 // `setVar(N, arrayItems(N).reverse())` lives in the shared
                 // shIR→shIR transform (transforms/method_lowerings.rs);
@@ -13758,7 +14598,7 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                         "method `{}` on {}receiver (no proven JS-equivalent yet)",
                         rust_name,
                         match recv_ty {
-                            Ty::Int => "int ",
+                            Ty::Int(_) => "int ",
                             Ty::Str => "string ",
                             Ty::Bytes => "byte ",
                             Ty::Bool => "bool ",
@@ -13824,7 +14664,6 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
             }
             if tyname == "u8" || tyname == "u32" || tyname == "u64"
                 || tyname == "usize" || tyname == "i32" || tyname == "i64"
-                || tyname == "i128" || tyname == "u128"
             {
                 return value_expr(&c.expr, cx);
             }
@@ -14003,15 +14842,30 @@ fn value_expr(e: &syn::Expr, cx: &Cx) -> Value {
                     "func": "strSlice", "purity": "PureCpu", "type": "Call"
                 });
             }
-            let base = match &*ix.expr {
-                syn::Expr::Path(p) if p.qself.is_none() => p,
-                other => refuse("indexing base (plain variables only)", other.span()),
+            // Allow indexing on a computed base (field access, method
+            // call, ...) by hoisting it to a temp variable that names the
+            // array in the store, so the rest of the indexing logic (which
+            // keys off a plain name) keeps working.
+            let base_path: syn::ExprPath = match &*ix.expr {
+                syn::Expr::Path(p) if p.qself.is_none() => p.clone(),
+                other => {
+                    let v = value_expr(other, cx);
+                    let temp = fresh_tmp(cx, "__sh2b");
+                    let ty = infer_ty(other, cx);
+                    cx.vars.borrow_mut().insert(temp.clone(), ty.clone());
+                    if ty_is_array_value(&ty, cx) {
+                        cx.hoist.borrow_mut().push(set_array_stmt(&temp, vec![v]));
+                    } else {
+                        cx.hoist.borrow_mut().push(assign_stmt(&temp, v));
+                    }
+                    syn::parse_str(&temp).unwrap_or_else(|_| refuse("temporary name", other.span()))
+                }
             };
             if !matches!(infer_ty(&*ix.expr, cx), Ty::Arr(..)) {
                 refuse("indexing a non-array receiver", ix.expr.span());
             }
-            let Some(id) = single_path(base) else {
-                refuse("indexing base path", base.span());
+            let Some(id) = single_path(&base_path) else {
+                refuse("indexing base path", ix.expr.span());
             };
             // an ARRAY-BACKED element (a payload) reads raw: arrayIndex
             // would String() it to "tag,f0" and the match below would
@@ -14283,7 +15137,7 @@ fn arith_expr(e: &syn::Expr, cx: &Cx) -> Value {
             let v = value_expr(e, cx);
             let tmp = fresh_tmp(cx, "__sh2a");
             cx.hoist.borrow_mut().push(assign_stmt(&tmp, v));
-            cx.vars.borrow_mut().insert(tmp.clone(), Ty::Int);
+            cx.vars.borrow_mut().insert(tmp.clone(), Ty::Int(None));
             arith_var(&tmp)
         }
         syn::Expr::Field(f) => {
@@ -14298,7 +15152,7 @@ fn arith_expr(e: &syn::Expr, cx: &Cx) -> Value {
             });
             let tmp = fresh_tmp(cx, "__sh2f");
             cx.hoist.borrow_mut().push(assign_stmt(&tmp, v));
-            cx.vars.borrow_mut().insert(tmp.clone(), Ty::Int);
+            cx.vars.borrow_mut().insert(tmp.clone(), Ty::Int(None));
             arith_var(&tmp)
         }
         other => refuse("expression in arithmetic", other.span()),
@@ -14756,6 +15610,9 @@ fn test_string(e: &syn::Expr, cx: &Cx) -> String {
             _ => refuse("unary operator in condition", u.op.span()),
         },
         syn::Expr::Paren(p) => format!("( {} )", test_string(&p.expr, cx)),
+        syn::Expr::Group(g) => format!("( {} )", test_string(&g.expr, cx)),
+        syn::Expr::Cast(c) => test_string(&c.expr, cx),
+        syn::Expr::Reference(r) => test_string(&r.expr, cx),
         // a bare boolean VARIABLE is not representable in the test
         // grammar: `$b` alone parses as a nonempty-string/file test, not
         // a bool read. Refuse until a bool-var contract lands.
